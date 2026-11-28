@@ -137,6 +137,17 @@ const pidFromLog = (name: string, label: string) => () => {
   return m ? Number(m[1]) : false;
 };
 
+describe('bin/bg --help', () => {
+  test('prints the whole header, first line to last', () => {
+    const r = bg(['--help']);
+    expect(r.code).toBe(0);
+    const lines = r.out.trimEnd().split('\n');
+    expect(lines[0]).toStartWith('bg start <name>');
+    expect(lines.at(-1)).toBe('(name already running, or the stop would kill the caller).');
+    expect(r.out).not.toContain('NOTE: this file'); // stops at the header's end
+  });
+});
+
 describe('bin/bg start', () => {
   test('runs detached in its own process group and reports success to the task channel', async () => {
     const r = bg(['start', 'Hello World', '--channel', '4242', '--', 'echo hi; sleep 1.2; echo all done']);
