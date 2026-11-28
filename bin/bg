@@ -66,7 +66,9 @@ STOP_GRACE="${BG_STOP_GRACE:-10}"
 KEEP="${BG_KEEP:-7d}"
 LOCK=""
 
-usage() { sed -n '2,50p' "$SELF" | sed 's/^# \{0,1\}//'; }
+# The header comment, up to its first blank line (not a fixed line range,
+# which silently drops lines when the header grows).
+usage() { awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$SELF"; }
 die() { echo "bg: $*" >&2; exit 1; }
 refuse() { echo "bg: REFUSED: $*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required (bin/install installs it)"; }
