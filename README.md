@@ -13,6 +13,7 @@ A tiny relay that forwards Discord messages to [Claude Code](https://docs.claude
 - **Capabilities page** — read-only inventory of what the host's Claude Code can reach: MCP servers with live health, skills (project, personal, plugin), and installed plugins
 - **Memories page** — what Claude Code remembers on the host: its auto-saved memories for the relay's project, the instruction files (CLAUDE.md / AGENTS.md / rules) it reads every run, and memory folders of other projects
 - **Scheduled jobs** — ask the agent to "watch X and alert me in #channel" and it writes a watcher script and registers it on a cron schedule with that channel as the delivery target; no billed agent turn per check (see `/jobs`, the dashboard card, and [docs/scheduled-jobs.md](docs/scheduled-jobs.md))
+- **Background tasks** — long work (builds, renders, uploads) runs through `bin/bg`: it outlives the turn that started it, reports its own outcome to the conversation, and can be listed, stopped and restarted safely from a later turn (see [docs/background-tasks.md](docs/background-tasks.md))
 - **Gateway is outbound-only** — the bot opens a WebSocket to Discord; nothing connects inbound to your machine, so it works behind NAT/VPN/private hosts (exe.dev, Tailscale) with no open ports
 
 ## Quick start on exe.dev (recommended)
@@ -239,6 +240,26 @@ A relay that spawns `claude -p` on a starved VM looks exactly like a dead bot: t
 - **Before every run** the relay reads available memory (Linux `MemAvailable`). Below `LOW_MEMORY_MB` (default `512`) it posts a warning to the conversation naming the heaviest pm2 processes (at most once per 15 min per channel) and prepends the same facts to the agent's prompt, so the agent cleans up instead of guessing why its tools are slow. The run is never blocked — the message asking for the cleanup must get through. Set `LOW_MEMORY_MB=0` to disable.
 - **`bin/preview`** is how the agent starts throwaway servers (PR previews, demos) under pm2: deterministic `preview-<name>` names so a re-deploy restarts instead of adding a sibling, a TTL (default 3 days), a pm2 memory cap (default 512M), and a refusal to start when memory is low or `PREVIEW_MAX` (default 4) previews are already running. `bin/preview list`, `stop <name>`, `gc` (reap expired; `--all` for everything) and `check` (memory only; exit 2 when low) round it out. The registry lives in `data/previews.json`. `AGENTS.md` tells the agent to use it instead of bare `pm2 start`, and to bookmark only durable apps.
 
+## Background tasks (`bin/bg`)
+
+A relay run is one-shot — a Bash call is capped at 5 minutes and a new message kills the run in progress — so the agent starts long work in the background and manages it from later turns. `bin/bg` is how it does both:
+
+```bash
+bin/bg start ep12-render --cwd ~/video --channel <id> -- bash render.sh ep12
+bin/bg list | status <name> | logs <name>
+bin/bg stop <name> | restart <name>
+```
+
+- **Every task has a name and a record** (`data/bg/<name>/`: command, log, how it ended), so `list` and `status` say what is running, what finished, and what failed with which exit code. A task whose supervisor vanished (host reboot, OOM kill) is detected and reported as *lost* rather than left looking alive.
+- **The task reports its own outcome** to the channel it was started for — success or failure, with the exit status and the last log lines — through `bin/notify`, so it also reaches the agent's next turn as context. A task the agent stopped reports nothing.
+- **Stop and restart act on the whole task.** It runs in its own process group under a small supervisor; `stop` signals that recorded group and any descendants that left it (SIGTERM, then SIGKILL after `BG_STOP_GRACE`, default 10 s) — never a name pattern, so it cannot hit the agent's own run or leave half a task carrying on. It refuses to run from inside the task it would kill.
+- **Shell scripts run from a frozen copy**, so the agent editing a script cannot corrupt a task that is executing it; `restart` applies the edit. Scripts that read their own location, or are named inside a quoted command line, run in place and are flagged as such.
+- **Before each run the relay tells the agent what is running** (name, age, where it reports, scripts not to edit), plus any outcome that could not be delivered to Discord.
+
+Related hardening: the relay hands the prompt to `claude -p` on **stdin**, not as an argument. A process's arguments are what `pkill -f` matches, so with the prompt in argv a pattern kill for any word in the user's message would also match — and kill — the agent's own run.
+
+`AGENTS.md` tells the agent to use `bin/bg` instead of `nohup`/`pkill`; the full contract is in [docs/background-tasks.md](docs/background-tasks.md).
+
 ## Attachments
 
 Images, audio, video, and any other file you attach are downloaded to `data/incoming/<attachment_id>-<name>` and the local path (plus MIME type) is appended to the prompt — Claude reads images/text/PDFs with its `Read` tool and handles the rest with its own tools (ffmpeg, transcription, …). Discord's standard 25 MB upload limit applies. Files are not auto-deleted — wipe `data/incoming/` periodically if you don't want them around.
@@ -281,7 +302,7 @@ the settings table.
 
 ## Data
 
-Everything is stored in `data/app.db` (SQLite): `settings` (token, owner, sessions, model/effort, flags), `allowed_users`, `channel_modes`, `bookmarks`, `jobs`, `pending_context` (out-of-band notifications queued as agent context), and the `message_log`/`step_log` behind the dashboard's activity feed. `data/previews.json` is `bin/preview`'s registry of running preview servers. To wipe state: stop the process, delete `data/app.db*` and `data/incoming/`, restart — or use **Reset everything** in the dashboard.
+Everything is stored in `data/app.db` (SQLite): `settings` (token, owner, sessions, model/effort, flags), `allowed_users`, `channel_modes`, `bookmarks`, `jobs`, `pending_context` (out-of-band notifications queued as agent context), and the `message_log`/`step_log` behind the dashboard's activity feed. `data/previews.json` is `bin/preview`'s registry of running preview servers; `data/bg/` holds `bin/bg`'s background-task records and logs. To wipe state: stop the process, delete `data/app.db*` and `data/incoming/`, restart — or use **Reset everything** in the dashboard.
 
 ## Security
 

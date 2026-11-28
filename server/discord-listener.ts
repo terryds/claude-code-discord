@@ -101,6 +101,7 @@ import {
   formatLowMemoryWarning,
   shouldWarnChannel,
 } from './host-memory.ts';
+import { formatBackgroundTasksContext, listBackgroundTasks } from './background-tasks.ts';
 import { getDashboardUrl } from './dashboard-url.ts';
 import { startUpdate } from './updater.ts';
 import { listSkills } from './skills.ts';
@@ -547,6 +548,16 @@ function startEngineRun(
       console.warn('[discord] host memory check failed:', err);
     }
 
+    // Background work started in earlier turns (bin/bg): say what is still
+    // running, and what ended without anyone being told, so the agent checks
+    // or stops it through bin/bg instead of guessing from `ps`.
+    try {
+      const note = formatBackgroundTasksContext(await listBackgroundTasks(), channelId);
+      if (note && !abort.signal.aborted) prompt = `${note}\n\n${prompt}`;
+    } catch (err) {
+      console.warn('[discord] background task check failed:', err);
+    }
+
     let result: EngineResult;
     try {
       // Fresh conversations get the persona prepended to their first prompt;
@@ -991,7 +1002,8 @@ function contextPrefix(src: Message | ChatInputCommandInteraction, threaded: boo
  */
 const ANSWER_FIRST_HINT =
   'Answer any question in this message before starting slow work; a command that may run longer ' +
-  'than a few minutes must be started detached and report back with bin/notify, never run in the foreground.';
+  'than a few minutes must be started with bin/bg (it runs detached and reports back here), never ' +
+  'run in the foreground.';
 
 /** Keep the original filename readable on disk, but strip anything that could
  *  escape the incoming dir or confuse the shell. */
