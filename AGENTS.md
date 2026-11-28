@@ -56,39 +56,85 @@ Rules, in order:
    final reply *first*, and only then decide whether extra work is needed.
    Never make the answer wait on a build, deploy, test suite, sync, or
    download.
-2. **Anything that might exceed ~5 minutes runs detached, not in the
-   foreground.** Builds, full test suites, backfills, large downloads,
-   model/package installs, scrapes — kick them off with `setsid nohup` so
-   they outlive your turn, and have the job itself report back to the
-   conversation with `bin/notify --channel <id>` when it finishes (the
-   channel/thread id is in the Discord context line at the top of the
-   message; for a DM use `bin/notify` with no `--channel`). Resolve absolute
-   paths while your turn is alive:
+2. **Anything that might exceed ~5 minutes runs as a background task, not in
+   the foreground.** Builds, full test suites, backfills, large downloads,
+   model/package installs, renders, scrapes — start them with `bin/bg` (next
+   section). It detaches the work so it outlives your turn, and reports the
+   outcome to the conversation itself when the work ends — success or
+   failure, with the exit status and the last log lines (the channel/thread
+   id is in the Discord context line at the top of the message; in a DM
+   leave `--channel` out):
 
    ```bash
-   N="$PWD/bin/notify"; CH=<channel or thread id from the context line>
-   setsid nohup bash -c "
-     cd /path/to/project
-     if bun run build > build.log 2>&1; then
-       \"$N\" --channel $CH '✅ Build finished — ready to test.'
-     else
-       { echo '❌ Build failed. Last lines:'; tail -20 build.log; } | \"$N\" --channel $CH
-     fi
-   " >/dev/null 2>&1 < /dev/null &
+   CH=<channel or thread id from the context line>
+   bin/bg start shop-build --cwd /path/to/project --channel $CH -- bun run build
    ```
 
-   Then **say in your reply that it is running detached and will report
-   back here**, with a rough ETA. Do not poll or `sleep` waiting for it.
+   Then **say in your reply that it is running in the background and will
+   report back here**, with a rough ETA. Do not poll or `sleep` waiting for it.
 3. **Never end a turn with a non-answer.** "No response requested.", "Done."
    with nothing else, or an empty message are failures. If a tool call was
    killed at its time limit, say so and say what you did about it (restarted
-   detached, or what the user should decide). If you genuinely have nothing
+   with `bin/bg`, or what the user should decide). If you genuinely have nothing
    to add, confirm what the user said in one line instead of staying silent.
 4. If a long command is unavoidable in the foreground (it must finish before
    you can answer), tell the user up front in a short interim line via
    `bin/discord send <channel_id> "…"` that it will take a while, keep the
    command itself under the cap (`timeout 240 …`), and still write a real
    final reply even if it gets cut off.
+
+## Background work — `bin/bg`, never `nohup` + `pkill`
+
+Work you start in the background outlives your turn, so a *later* turn has to
+check on it, restart it or stop it. Done by hand that has gone wrong in every
+way it can: a `pkill -f` that killed the agent's own run mid-reply, a restart
+that killed a build's worker while its wrapper carried on and posted an empty
+error, a script edited while a task was still executing it, failures nobody
+noticed. So every background task goes through `bin/bg`:
+
+```bash
+bin/bg start ep12-render --cwd ~/video --channel $CH -- bash render.sh ep12
+bin/bg start site-build --channel $CH -- 'cd ~/site && bun install && bun run build'
+bin/bg list                    # running / succeeded / failed (exit code) / stopped / lost
+bin/bg status ep12-render      # one task: state, command, last output
+bin/bg logs ep12-render -n 100
+bin/bg stop ep12-render        # ends the WHOLE task; posts no failure message
+bin/bg restart ep12-render     # stop + start again: same command, cwd and channel
+```
+
+- **Start with `bin/bg start <name> … -- <command>`, never bare `nohup`,
+  `setsid` or `&`.** Several words run as given (`-- bash render.sh ep12`);
+  for shell syntax (`cd`, `&&`, pipes, `VAR=x`) pass **one quoted string**.
+- **One name per piece of work, reused.** `start` refuses (exit 2) while a
+  task of that name is running — use `restart`; never start a twin under a
+  new name.
+- **Never `pkill`, `killall` or `kill <a pid you found in ps>` on background
+  work.** A pattern hits every process whose command line happens to
+  contain it — that has included the agent's own run — and killing one
+  process of a task leaves the rest of it carrying on.
+  `bin/bg stop <name>` signals exactly that task's recorded process group and
+  its descendants, waits until they are gone, and refuses (exit 2) if you are
+  running *inside* the task it would kill.
+- **Do not hand-roll the report** (`&& notify ✅ || notify ❌`). `bin/bg`
+  reports the outcome itself — exit status plus the last log lines — and
+  stays silent for a task you stopped. Print what the user should see as the
+  command's last lines of output. `--quiet` drops the success message (for a
+  command that sends its own); a failure is always reported.
+- **Editing a script a task is running.** Shell scripts given as words are
+  run from a **frozen copy**, so editing the file is safe and `restart`
+  applies the edit. The exceptions run from the original file and `start`
+  prints `IN PLACE:` for them — a script that reads its own location (`$0`,
+  `BASH_SOURCE`), and any script named inside a quoted command string. Do
+  not edit those while the task runs: stop it first.
+- **To learn how something went, ask `bin/bg`** (`status`, `list`, `logs`),
+  not `ps` or a log file you remember. When tasks are running, the relay
+  lists them at the top of your prompt.
+- `bin/bg` is for work that **ends**. Servers that stay up go through
+  `bin/preview` / pm2 (below); the relay's own update through
+  `bin/safe-update-relay`.
+
+The full contract — states, what the report contains, stop semantics, limits
+— is in `docs/background-tasks.md`; read it before a non-trivial use.
 
 ## Discord tools: `bin/discord`
 
@@ -230,21 +276,24 @@ in a channel or thread, report back there (its id is in the Discord context
 line), not to their DM. Messages are Markdown (Discord-native); `--dry-run`
 prints the request instead of sending.
 
-To say something **later**, schedule a detached job that outlives your turn
-(same trick safe-update-relay uses). Use an absolute path — resolve it while
-your turn is still alive, e.g. `N="$PWD/bin/notify"`:
+To say something **later**, start a background task that outlives your turn
+(`bin/bg`, above — named, so it can be listed and cancelled with
+`bin/bg stop <name>`). Use an absolute path to `bin/notify` — resolve it
+while your turn is still alive, e.g. `N="$PWD/bin/notify"`:
 
 ```bash
 # one-off in 2 minutes — survives your process exiting and pm2 restarts,
-# but NOT a host reboot; use a job (below) for durable/recurring schedules:
-setsid nohup bash -c "sleep 120 && \"$N\" '👋 2 minutes are up'" >/dev/null 2>&1 &
+# but NOT a host reboot (the task is then reported as lost); use a job
+# (below) for durable/recurring schedules. --quiet: the reminder is the
+# message, no "finished" notice on top.
+bin/bg start remind-standup --quiet -- "sleep 120 && '$N' --channel $CH '👋 2 minutes are up'"
 ```
 
 For "check X later and tell me" — a real agent turn, not canned text — have
-the scheduled job run a fresh headless turn and pipe the result:
+the task run a fresh headless turn and pipe the result:
 
 ```bash
-setsid nohup bash -c "sleep 7200 && cd $PWD && claude -p 'Check the deploy status of foo; summarize in 3 lines.' --permission-mode bypassPermissions 2>&1 | \"$N\"" >/dev/null 2>&1 &
+bin/bg start check-foo-deploy --quiet --channel $CH -- "sleep 7200 && echo 'Check the deploy status of foo; summarize in 3 lines.' | claude -p --permission-mode bypassPermissions 2>&1 | '$N' --channel $CH"
 ```
 
 Prefer a fresh session with a self-contained prompt over `--resume`: resuming
