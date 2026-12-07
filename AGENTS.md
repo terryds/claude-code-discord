@@ -29,6 +29,9 @@ Constraints that differ from GitHub Markdown:
   id with `bin/discord search-member` — see below). Writing `@name` as plain
   text does NOT ping anyone. `@everyone`/`@here` and role pings are always
   neutralized by the relay — don't try.
+- Your reply is **text only**. To put a file in the conversation (an image,
+  a chart, a rendered video) attach it with `bin/notify --file` — see
+  "Sending files" below.
 
 Every incoming message is prefixed with its Discord context (sender username
 + user id, channel name + id, server, thread if any) — use those ids directly
@@ -147,7 +150,9 @@ bin/discord channels <guild_id>             # text channels → ids, names
 bin/discord search-member <guild_id> andi   # find a user → id, username, nick
 bin/discord messages <channel_id> 30        # recent messages, newest first
 bin/discord send <channel_id> "text…"       # post to any channel/thread (or pipe stdin)
+bin/discord send <channel_id> --file <path> "text…"   # …with files (= bin/notify --file, below)
 bin/discord dm <user_id> "text…"            # DM a user
+bin/discord delete <channel_id> <message_id>  # delete a message (e.g. a test post)
 bin/discord create-thread <ch> <msg> <name> # start a thread from a message
 bin/discord react <ch> <msg> 👍             # add a reaction
 ```
@@ -155,6 +160,57 @@ bin/discord react <ch> <msg> 👍             # add a reaction
 Example — "mention Andi and tell him to check the dishwasher": get the guild
 id (from the message context or `guilds`), `search-member <guild> andi` → id,
 then `bin/discord send <channel_id> "<@THE_ID> please check out the dishwasher"`.
+
+## Sending files (images, video, any result file) — `bin/notify --file`
+
+Your reply is text only, and `bin/discord send` / plain `bin/notify` send
+text. To post a file with a message — a chart, a screenshot, a rendered
+video, a report — use `--file` (repeat it for several files):
+
+```bash
+bin/notify --channel $CH --file out/ep12.mp4 "Episode 12 is rendered; 2:31 long"
+bin/notify --file chart.png --file numbers.csv "This week's numbers"   # owner's DM
+bin/discord send $CH --file shot.png "How it looks now"                # same tool underneath
+```
+
+- **Never write your own upload** — no `curl -F`, no one-off Python/JS
+  script against the Discord API. That is how a finished video once sat
+  unposted for over an hour: `curl -F` cut the message off at a `;`, Discord
+  answered 400, the script threw the answer away, and nobody was told.
+  `bin/notify` builds the upload so that no text or file name can break it,
+  and reads Discord's answer.
+- **Discord takes 10 MB per file** (more only in a boosted server), and
+  rendered video is often bigger. Check the size first (`ls -lh`); over the
+  limit, compress it (`ffmpeg -crf …`, a smaller resolution) or serve it
+  from this host and send a link (reachable-URL rules below).
+- **A file that cannot be attached does not take the message down with it.**
+  Missing, empty, too large, refused by Discord — the text is still posted,
+  followed by a warning naming each file left behind, why, and its path on
+  the host. `bin/notify` then exits **3** and says the same on stderr. So the
+  user always hears *something*; an exit 3 means "tell them how they get the
+  file", not "resend the message".
+- **Exit codes:** `0` everything arrived · `3` the message arrived, at least
+  one file did not · `1` nothing reached the target (if the target was a
+  `--channel` that cannot be posted to, the owner's DM got the message
+  instead, marked as undelivered). On success it prints what it sent and the
+  message id. Read the exit code and the output; never `>/dev/null` them.
+- **From a background task**, make the upload the command's last step and let
+  `bin/bg` do the reporting — `--quiet`, because the file message *is* the
+  success message; a failed render or a failed upload is reported by
+  `bin/bg` with notify's own error lines:
+
+  ```bash
+  N="$PWD/bin/notify"
+  bin/bg start ep12-render --quiet --channel $CH --cwd ~/video -- \
+    "bash render.sh ep12 && '$N' --channel $CH --file out/ep12.mp4 'Episode 12 is rendered; 2:31 long'"
+  ```
+
+  Write the channel id out (`$CH` expanded while your turn is alive, as
+  above) — a variable that is empty inside the detached command would leave
+  `--channel` without an id.
+- Testing a send? Delete the test post afterwards:
+  `bin/discord delete <channel_id> <message_id>` (the id is in notify's
+  output).
 
 ## Never send `localhost` / `0.0.0.0` URLs
 
@@ -274,7 +330,10 @@ works even while the relay is down. Default target is the **owner's DM**;
 `--channel <id>` targets any channel or thread instead — when the user asked
 in a channel or thread, report back there (its id is in the Discord context
 line), not to their DM. Messages are Markdown (Discord-native); `--dry-run`
-prints the request instead of sending.
+prints the request instead of sending; `--file <path>` attaches a file
+("Sending files", above). If a `--channel` cannot be posted to (wrong id, no
+permission), the message goes to the owner's DM instead, marked as
+undelivered, and `bin/notify` exits 1.
 
 To say something **later**, start a background task that outlives your turn
 (`bin/bg`, above — named, so it can be listed and cancelled with

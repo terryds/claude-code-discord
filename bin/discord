@@ -14,22 +14,30 @@
 #   messages <channel_id> [limit]             recent messages, newest first (default 20)
 #   send <channel_id> [text...]               send Markdown (args or stdin, chunked;
 #                                             <@user_id> pings work, @everyone never)
+#   send <channel_id> --file <path> [text...] send files with the message (repeat
+#                                             --file); handed to bin/notify — see
+#                                             its --help for limits and exit codes
 #   dm <user_id> [text...]                    open a DM with a user and send to it
+#                                             (takes --file too)
+#   delete <channel_id> <message_id>          delete a message (the bot's own, or
+#                                             any with Manage Messages)
 #   create-thread <channel_id> <message_id> <name>   start a public thread from a message
 #   react <channel_id> <message_id> <emoji>   add a reaction (unicode emoji)
 #
 # To mention someone in a message: find their id with search-member, then
 # include <@THEIR_ID> in the text you send.
 #
-# Env: RELAY_DB overrides the settings DB path.
+# Env: RELAY_DB overrides the settings DB path; DISCORD_API points at a
+# different API base (tests).
 
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DB="${RELAY_DB:-$REPO_DIR/data/app.db}"
-API="https://discord.com/api/v10"
+API="${DISCORD_API:-https://discord.com/api/v10}"
 
-usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+# The header comment, up to its first blank line.
+usage() { awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
 
 if [ $# -lt 1 ]; then usage; exit 1; fi
 CMD="$1"; shift
@@ -94,6 +102,20 @@ send_to() {
   echo '{"ok":true}'
 }
 
+# send_any <channel_id> [--file <path>]… [text…] — files are bin/notify's job:
+# it builds the upload safely and still posts the text (plus a warning) when a
+# file cannot be attached.
+send_any() {
+  local channel="$1" a
+  shift
+  for a in "$@"; do
+    case "$a" in
+      --file|--file=*) exec "$REPO_DIR/bin/notify" --channel "$channel" "$@" ;;
+    esac
+  done
+  send_to "$channel" "$(read_text "$@")"
+}
+
 case "$CMD" in
   guilds)
     api GET "/users/@me/guilds" | jq -c '[.[] | {id, name}]'
@@ -130,13 +152,18 @@ case "$CMD" in
     ;;
   send)
     CH="${1:?usage: discord send <channel_id> [text...]}"; shift
-    send_to "$CH" "$(read_text "$@")"
+    send_any "$CH" "$@"
     ;;
   dm)
     USER="${1:?usage: discord dm <user_id> [text...]}"; shift
     CH="$(api POST "/users/@me/channels" "$(jq -n --arg id "$USER" '{recipient_id: $id}')" | jq -r '.id')"
     [ -n "$CH" ] || exit 1
-    send_to "$CH" "$(read_text "$@")"
+    send_any "$CH" "$@"
+    ;;
+  delete)
+    CH="${1:?usage: discord delete <channel_id> <message_id>}"
+    MSGID="${2:?message_id required}"
+    api DELETE "/channels/$CH/messages/$MSGID" >/dev/null && echo '{"ok":true}'
     ;;
   create-thread)
     CH="${1:?usage: discord create-thread <channel_id> <message_id> <name>}"

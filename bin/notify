@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# notify [--channel <channel_id>] [--md] [--dry-run] [message...]
+# notify [--channel <channel_id>] [--file <path>]… [--dry-run] [message…]
 #
-# Push a message to Discord, independent of the relay process. Reads the bot
-# token (and the owner's DM channel) from the relay's settings DB
-# (data/app.db), same as safe-update-relay — so it works even while the relay
-# is down or mid-restart.
+# Push a message — and, with --file, files (a rendered video, an image, a
+# report) — to Discord, independent of the relay process. Reads the bot token
+# (and the owner's DM channel) from the relay's settings DB (data/app.db), so
+# it works even while the relay is down or mid-restart.
 #
-# Default target is the OWNER'S DM. Scheduled jobs must NOT call this — their
-# stdout is delivered by the scheduler to the job's own channel; notify is for
-# ad-hoc proactive messages ("tell me later" timers, deploy pings).
+# Default target is the OWNER'S DM. Scheduled jobs must NOT call this for
+# their text — their stdout is delivered by the scheduler to the job's own
+# channel; notify is for ad-hoc proactive messages ("tell me later" timers,
+# deploy pings) and for posting result files.
 #
 # Message comes from the args, or from stdin when no message args are given
 # (e.g. `claude -p "..." | bin/notify`). Discord renders Markdown natively;
@@ -17,117 +18,220 @@
 #
 # Options:
 #   --channel <id>  target channel or thread id (default: the owner's DM)
+#   --file <path>   attach a file to the message; repeat for several. With
+#                   --file the message itself is optional.
 #   --md            accepted for compatibility — Discord messages are already
 #                   Markdown, so this is a no-op
 #   --dry-run       print the request bodies instead of sending
 #
-# Delivery path: sends are routed through the relay's POST /api/notify when
-# the relay is up — that logs the message to the dashboard feed and queues it
-# as context for the agent's next turn in the target conversation. When the
-# relay is down, falls back to the direct Discord API and (for owner-DM
-# sends) best-effort records the same bookkeeping straight into the DB.
+# Files, and what happens when one cannot be attached:
+#   The message and its files go out as ONE Discord message (files in groups
+#   of 10; a message over 1900 chars follows the files as text). Discord
+#   accepts 10 MB per file — more only in boosted servers — and decides that
+#   itself, so a file that is missing, empty, too large or refused does NOT
+#   take the message down with it: the text is still posted, followed by a
+#   warning that names each file left behind, why, and its path on this host.
+#   notify then exits 3 and says the same on stderr.
 #
-# Env: RELAY_DB overrides the settings DB path; RELAY_URL overrides the relay
-# base URL (default: tries http://127.0.0.1:$PORT, then :8100, then :8101);
-# NOTIFY_TOKEN is forwarded as X-Notify-Token if the relay requires one.
+# A message that cannot be posted to its --channel at all (wrong id, no
+# permission, a --channel with no id after it) is sent to the owner's DM
+# instead, marked as undelivered, and notify exits 1.
+#
+# Exit codes: 0 delivered in full · 1 not delivered to the target (see
+# stderr; the owner's DM may hold a copy) · 3 the message was delivered but
+# at least one file was not attached.
+#
+# Delivery path: text is routed through the relay's POST /api/notify when the
+# relay is up — that logs the message to the dashboard feed and queues it as
+# context for the agent's next turn in the target conversation. When the
+# relay is down, and always for a message with files, notify talks to the
+# Discord API directly and best-effort records the same bookkeeping straight
+# into the DB.
+#
+# Env: RELAY_DB overrides the settings DB path; RELAY_URL is the relay base
+# URL (when unset: http://127.0.0.1:$PORT, then :8100, then :8101);
+# NOTIFY_TOKEN is forwarded as X-Notify-Token if the relay requires one;
+# NOTIFY_UPLOAD_TIMEOUT (default 240) caps one upload in seconds — keep it
+# under the 5-minute limit of an agent's Bash call, so there is time left to
+# post the text when an upload stalls; NOTIFY_MAX_FILE_MB (default 100) is
+# the size above which a file is not even tried; DISCORD_API points at a
+# different API base (tests).
+
+# NOTE: like bin/bg, this file only ever runs through `main "$@"; exit` on its
+# last line, so bash has parsed all of it before running any of it — an edit
+# or `git pull` underneath a notify that is mid-upload cannot corrupt it.
 
 set -uo pipefail
 
+SELF="${BASH_SOURCE[0]}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DB="${RELAY_DB:-$REPO_DIR/data/app.db}"
-API="https://discord.com/api/v10"
+API="${DISCORD_API:-https://discord.com/api/v10}"
+UPLOAD_TIMEOUT="${NOTIFY_UPLOAD_TIMEOUT:-240}"
+MAX_FILE_MB="${NOTIFY_MAX_FILE_MB:-100}"
+MAX_CHUNK=1900         # Discord caps message content at 2000 chars
+FILES_PER_MESSAGE=10   # Discord's cap on attachments per message
 
+TOKEN=""
 CHANNEL_ID=""
 EXPLICIT_CHANNEL=0
+TARGET_ERR=""          # set when --channel was given without a usable id
 DRY_RUN=0
-MSG_ARGS=()
+TMP=""
+LAST_ERR=""            # why the last failed step failed, one line
+HTTP=""                # status of the last Discord API call
+RESP=""                # body of the last Discord API call
+MSG_ID=""              # id of the last uploaded message
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --channel) CHANNEL_ID="${2:?--channel needs a value}"; EXPLICIT_CHANNEL=1; shift 2 ;;
-    --md)      shift ;; # no-op: Discord is Markdown-native
-    --dry-run) DRY_RUN=1; shift ;;
-    -h|--help) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *)         MSG_ARGS+=("$1"); shift ;;
-  esac
-done
+usage() { awk 'NR > 1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "$SELF"; }
+err() { echo "notify: $*" >&2; }
 
-if [ ${#MSG_ARGS[@]} -gt 0 ]; then
-  MSG="${MSG_ARGS[*]}"
-else
-  MSG="$(cat)"
-fi
-# Empty message → silent no-op, so piped callers that output nothing on quiet
-# runs don't error. (Glob match, not ${MSG//…/} substitution: the latter is
-# quadratic in bash and hangs for minutes on large piped input.)
-if [[ "$MSG" != *[![:space:]]* ]]; then
-  exit 0
-fi
+# ── Discord API ───────────────────────────────────────────────────────
 
-# Try the relay's /api/notify first; 0 = accepted (message delivered + logged
-# + queued as agent context — nothing left to do).
-relay_send() {
+# request <max_seconds> <stdin_file> <curl args…> — one API call. The request
+# body is whatever <stdin_file> holds (curl reads it as `-`), so no message
+# text is ever part of a curl argument. Retries on 429 (sleeps retry_after +
+# 0.25s, up to 5 tries). 0 on 2xx, body in $RESP; otherwise 1 with the reason
+# in $LAST_ERR. The status is in $HTTP either way ("000": no answer).
+request() {
+  local max="$1" stdin="$2" attempt rc wait
+  shift 2
+  for attempt in 1 2 3 4 5; do
+    : > "$TMP/resp"
+    HTTP="$(curl -sS --connect-timeout 15 --max-time "$max" -o "$TMP/resp" -w '%{http_code}' \
+      -H "Authorization: Bot $TOKEN" "$@" < "$stdin" 2> "$TMP/curl-err")"
+    rc=$?
+    RESP="$(cat "$TMP/resp" 2>/dev/null || true)"
+    if [ "$rc" -ne 0 ]; then
+      HTTP=000
+      if [ "$rc" -eq 28 ]; then LAST_ERR="no answer from Discord within ${max}s (timed out)"
+      else LAST_ERR="could not reach Discord — $(head -n 1 "$TMP/curl-err" | LC_ALL=C cut -c1-200)"; fi
+      return 1
+    fi
+    # A 429 body is {message, retry_after, global}.
+    wait="$(printf '%s' "$RESP" | jq -r 'if type == "object" and has("retry_after") then .retry_after else empty end' 2>/dev/null)"
+    if [ "$HTTP" != 429 ] || [ -z "$wait" ]; then break; fi
+    if [ "$attempt" = 5 ]; then
+      LAST_ERR="rate limited by Discord (429) — gave up after 5 attempts"
+      return 1
+    fi
+    sleep "$(awk -v w="$wait" 'BEGIN { print w + 0.25 }')"
+  done
+  case "$HTTP" in 2??) return 0 ;; esac
+  # Discord errors are {message, code, errors?}; anything else is shown raw.
+  LAST_ERR="$(printf '%s' "$RESP" | jq -r --arg h "$HTTP" '
+    if type == "object" and has("message")
+    then "\(.message) (HTTP \($h)\(if has("code") then ", Discord code \(.code)" else "" end))"
+       + (if has("errors") then " " + (.errors | tostring | .[0:300]) else "" end)
+    else error("not a Discord error") end' 2>/dev/null)" ||
+    LAST_ERR="HTTP $HTTP from Discord: $(printf '%s' "$RESP" | tr '\n' ' ' | LC_ALL=C cut -c1-200)"
+  return 1
+}
+
+load_token() {
+  [ -z "$TOKEN" ] || return 0
+  TOKEN="$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='discord_bot_token'" 2>/dev/null || true)"
+  [ -n "$TOKEN" ] || { LAST_ERR="no discord_bot_token in $DB"; return 1; }
+}
+
+# Resolve the default target: the owner's DM channel (cached in settings; open
+# it via the API if missing and cache it back).
+resolve_channel() {
+  [ -z "$CHANNEL_ID" ] || return 0
+  CHANNEL_ID="$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='discord_dm_channel_id'" 2>/dev/null || true)"
+  [[ "$CHANNEL_ID" =~ ^[0-9]+$ ]] && return 0
+  CHANNEL_ID=""
+  local owner
+  owner="$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='discord_owner_id'" 2>/dev/null || true)"
+  if [ -z "$owner" ]; then
+    LAST_ERR="no target — finish onboarding (owner link) or pass --channel"
+    return 1
+  fi
+  jq -n --arg id "$owner" '{recipient_id: $id}' > "$TMP/body.json"
+  if ! request 15 "$TMP/body.json" -X POST "$API/users/@me/channels" \
+        -H 'Content-Type: application/json' --data-binary @-; then
+    LAST_ERR="couldn't open the owner's DM: $LAST_ERR"
+    return 1
+  fi
+  CHANNEL_ID="$(printf '%s' "$RESP" | jq -r '.id // empty' 2>/dev/null)"
+  if ! [[ "$CHANNEL_ID" =~ ^[0-9]+$ ]]; then
+    CHANNEL_ID=""
+    LAST_ERR="couldn't open the owner's DM: $(printf '%s' "$RESP" | LC_ALL=C cut -c1-200)"
+    return 1
+  fi
+  sqlite3 "$DB" "INSERT INTO settings (key, value) VALUES ('discord_dm_channel_id', '$CHANNEL_ID')
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value" 2>/dev/null || true
+}
+
+# ── text ──────────────────────────────────────────────────────────────
+
+# Try the relay's /api/notify; 0 = accepted (message delivered + logged +
+# queued as agent context — nothing left to do).
+relay_send() { # text
   [ "$DRY_RUN" = 0 ] || return 1
-  local body base code
-  body="$(jq -n --arg t "$MSG" --arg c "$CHANNEL_ID" \
+  local body base bases code
+  body="$(jq -n --arg t "$1" --arg c "$CHANNEL_ID" \
     '{text: $t, format: "md", source: "notify"}
      + (if $c != "" then {channel_id: $c} else {} end)')"
-  for base in ${RELAY_URL:-} ${PORT:+http://127.0.0.1:$PORT} \
-              http://127.0.0.1:8100 http://127.0.0.1:8101; do
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$base/api/notify" \
+  if [ -n "${RELAY_URL:-}" ]; then bases="$RELAY_URL"
+  else bases="${PORT:+http://127.0.0.1:$PORT} http://127.0.0.1:8100 http://127.0.0.1:8101"; fi
+  for base in $bases; do
+    code="$(printf '%s' "$body" | curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$base/api/notify" \
       -H 'Content-Type: application/json' \
       ${NOTIFY_TOKEN:+-H "X-Notify-Token: $NOTIFY_TOKEN"} \
-      -d "$body" 2>/dev/null)"
+      --data-binary @- 2>/dev/null)"
     [ "$code" = "200" ] && return 0
   done
   return 1
 }
 
-if relay_send; then
-  exit 0
-fi
+# Chunked send straight to the Discord API.
+direct_send() { # text
+  local msg="$1" chunk
+  load_token || return 1
+  resolve_channel || return 1
+  while [ -n "$msg" ]; do
+    chunk="${msg:0:$MAX_CHUNK}"
+    msg="${msg:$MAX_CHUNK}"
+    jq -n --arg t "$chunk" '{content: $t, allowed_mentions: {parse: ["users"]}}' > "$TMP/body.json"
+    if [ "$DRY_RUN" = 1 ]; then
+      cat "$TMP/body.json"
+      continue
+    fi
+    if ! request 15 "$TMP/body.json" -X POST "$API/channels/$CHANNEL_ID/messages" \
+          -H 'Content-Type: application/json' --data-binary @-; then
+      LAST_ERR="send failed: $LAST_ERR"
+      return 1
+    fi
+  done
+}
 
-TOKEN="$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='discord_bot_token'" 2>/dev/null || true)"
-if [ -z "$TOKEN" ]; then
-  echo "notify: no discord_bot_token in $DB" >&2
-  exit 1
-fi
-
-# Resolve the default target: the owner's DM channel (cached in settings; open
-# it via the API if missing and cache it back).
-if [ -z "$CHANNEL_ID" ]; then
-  CHANNEL_ID="$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='discord_dm_channel_id'" 2>/dev/null || true)"
-fi
-if [ -z "$CHANNEL_ID" ]; then
-  OWNER_ID="$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='discord_owner_id'" 2>/dev/null || true)"
-  if [ -z "$OWNER_ID" ]; then
-    echo "notify: no target — finish onboarding (owner link) or pass --channel" >&2
-    exit 1
+# The session key of the conversation in $CHANNEL_ID, as the relay builds it
+# (server/discord.ts): DM → dm:, thread → thread:, else channel:.
+session_key() {
+  local kind=dm type
+  if [ "$EXPLICIT_CHANNEL" = 1 ]; then
+    kind=channel
+    if request 10 /dev/null "$API/channels/$CHANNEL_ID"; then
+      type="$(printf '%s' "$RESP" | jq -r '.type // empty' 2>/dev/null)"
+      case "$type" in 1|3) kind=dm ;; 10|11|12) kind=thread ;; esac
+    fi
   fi
-  RESP="$(curl -s --max-time 15 -X POST "$API/users/@me/channels" \
-    -H "Authorization: Bot $TOKEN" -H 'Content-Type: application/json' \
-    -d "$(jq -n --arg id "$OWNER_ID" '{recipient_id: $id}')")"
-  CHANNEL_ID="$(echo "$RESP" | jq -r '.id // empty')"
-  if [ -z "$CHANNEL_ID" ]; then
-    echo "notify: couldn't open the owner's DM: $RESP" >&2
-    exit 1
-  fi
-  sqlite3 "$DB" "INSERT INTO settings (key, value) VALUES ('discord_dm_channel_id', '$CHANNEL_ID')
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value" 2>/dev/null || true
-fi
+  printf 'claude_session_id:%s:%s' "$kind" "$CHANNEL_ID"
+}
 
 # Direct-path bookkeeping: the relay wasn't involved, so record the message in
 # its DB ourselves — a dashboard-feed row plus context for the agent's next
-# turn in the owner's DM conversation. Only for default (owner-DM) sends —
-# for --channel targets we can't tell channel vs thread without the API.
-# Best-effort: never fails the send.
-record_direct() {
-  [ "$EXPLICIT_CHANNEL" = 0 ] || return 0
+# turn in the target conversation. Best-effort: never fails the send.
+record_direct() { # text
   [ "$DRY_RUN" = 0 ] || return 0
-  local now esc
+  [[ "$CHANNEL_ID" =~ ^[0-9]+$ ]] || return 0
+  local now esc key q="'"
   now="$(($(date +%s) * 1000))"
-  esc="${ORIG_MSG//\'/\'\'}"
+  esc="${1//$q/$q$q}" # via $q: bash 3.2 keeps the backslashes of a literal \'
+  key="$(session_key)"
   sqlite3 "$DB" "
+    PRAGMA busy_timeout = 3000;
     CREATE TABLE IF NOT EXISTS pending_context (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at INTEGER NOT NULL,
@@ -139,40 +243,245 @@ record_direct() {
     INSERT INTO message_log (created_at, direction, text, session_id, ok, error)
       VALUES ($now, 'out', '[notify] ' || '$esc', NULL, 1, NULL);
     INSERT INTO pending_context (created_at, source, text, session_key)
-      VALUES ($now, 'notify', substr('$esc', 1, 1500), 'claude_session_id:dm:' || '$CHANNEL_ID');
-  " 2>/dev/null || true
+      VALUES ($now, 'notify', substr('$esc', 1, 1500), '$key');
+  " >/dev/null 2>&1 || true
 }
 
-# Discord caps message content at 2000 chars; chunk conservatively. The loop
-# consumes $MSG chunk by chunk; keep the original for bookkeeping.
-MAX_CHUNK=1900
-ORIG_MSG="$MSG"
+# To the target: through the relay when it is up, else directly.
+send_text() { # text
+  if [ -n "$TARGET_ERR" ]; then LAST_ERR="$TARGET_ERR"; return 1; fi
+  relay_send "$1" && return 0
+  direct_send "$1" || return 1
+  record_direct "$1"
+}
 
-while [ -n "$MSG" ]; do
-  CHUNK="${MSG:0:$MAX_CHUNK}"
-  MSG="${MSG:$MAX_CHUNK}"
-  BODY="$(jq -n --arg t "$CHUNK" '{content: $t, allowed_mentions: {parse: ["users"]}}')"
-  if [ "$DRY_RUN" = "1" ]; then
-    echo "$BODY"
-    continue
+# send_text, and if the target channel cannot be posted to, the owner's DM
+# gets the message instead — a result nobody was told about is exactly what
+# must not happen. Still returns 1: it did not arrive where it was meant to.
+deliver() { # text
+  send_text "$1" && return 0
+  local why="$LAST_ERR" where="the owner's DM"
+  if [ -n "$TARGET_ERR" ]; then where="a channel"
+  elif [ "$EXPLICIT_CHANNEL" = 1 ]; then where="channel <#$CHANNEL_ID> (id \`$CHANNEL_ID\`)"; fi
+  err "NOT delivered to $(printf '%s' "$where" | tr -d '\140') — $why"
+  if [ "$EXPLICIT_CHANNEL" = 0 ] && [ -z "$TARGET_ERR" ]; then return 1; fi
+  CHANNEL_ID=""; EXPLICIT_CHANNEL=0; TARGET_ERR=""
+  if send_text "⚠️ **This could not be posted to $where** — $why. Sending it to you here instead:"$'\n\n'"$1"; then
+    err "sent to the owner's DM instead"
+  else
+    err "the owner's DM failed as well — $LAST_ERR"
   fi
-  # Retry on 429 ({message, retry_after, global}): sleep retry_after + 0.25s,
-  # up to 5 attempts — a burst of sends would otherwise drop messages.
-  for ATTEMPT in 1 2 3 4 5; do
-    RESP="$(curl -s --max-time 15 -X POST "$API/channels/$CHANNEL_ID/messages" \
-      -H "Authorization: Bot $TOKEN" -H 'Content-Type: application/json' -d "$BODY")"
-    WAIT="$(echo "$RESP" | jq -r 'if type == "object" and has("retry_after") then .retry_after else empty end' 2>/dev/null)"
-    [ -n "$WAIT" ] || break
-    sleep "$(awk -v w="$WAIT" 'BEGIN { print w + 0.25 }')"
+  return 1
+}
+
+# ── files ─────────────────────────────────────────────────────────────
+
+human_size() { # bytes
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1048576) printf "%.1f MB", b / 1048576
+    else if (b >= 1024) printf "%.0f KB", b / 1024
+    else printf "%d bytes", b }'
+}
+
+file_size() { wc -c < "$1" 2>/dev/null | tr -d '[:space:]'; }
+
+# Quote a value for a `curl -F` argument. Unquoted, curl ends the value at the
+# first `;` (and a file name at the first `,`) and reads the rest as options —
+# that is how a message with a semicolon in it once became invalid JSON. Inside
+# "…" only \ and " are special.
+form_quote() {
+  local s="${1//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+
+# The name the attachment gets in Discord: the file's own, minus characters
+# that cannot travel in a multipart header.
+attach_name() { printf '%s' "${1##*/}" | LC_ALL=C tr '\000-\037\177"\\' '_'; }
+
+SENT_NAMES=()
+FAIL_PATHS=()
+FAIL_WHYS=()
+fail_file() { FAIL_PATHS+=("$1"); FAIL_WHYS+=("$2"); } # path why
+
+# One Discord message: <content> (may be empty) with the files attached.
+# 0 ok (message id in $MSG_ID), else 1 with $LAST_ERR / $HTTP.
+upload() { # content file…
+  local content="$1" f i=0 form=()
+  shift
+  jq -n --arg t "$content" \
+    '{allowed_mentions: {parse: ["users"]}} + (if $t == "" then {} else {content: $t} end)' > "$TMP/payload.json"
+  if [ "$DRY_RUN" = 1 ]; then
+    jq '. + {files: $ARGS.positional}' "$TMP/payload.json" --args "$@"
+    MSG_ID="dry-run"
+    return 0
+  fi
+  for f in "$@"; do
+    form+=(-F "files[$i]=@$(form_quote "$f");filename=$(form_quote "$(attach_name "$f")")")
+    i=$((i + 1))
   done
-  if [ -n "$WAIT" ]; then
-    echo "notify: rate limited by Discord (429) — gave up after 5 attempts" >&2
-    exit 1
+  # The JSON part is read from stdin (`<-`): its text never touches the
+  # command line, whatever it contains.
+  request "$UPLOAD_TIMEOUT" "$TMP/payload.json" -X POST "$API/channels/$CHANNEL_ID/messages" \
+    -F 'payload_json=<-;type=application/json' "${form[@]}" || return 1
+  MSG_ID="$(printf '%s' "$RESP" | jq -r '.id // empty' 2>/dev/null)"
+  if [ -z "$MSG_ID" ]; then
+    LAST_ERR="Discord answered without a message id: $(printf '%s' "$RESP" | tr '\n' ' ' | LC_ALL=C cut -c1-200)"
+    return 1
   fi
-  if ! echo "$RESP" | jq -e '.id' >/dev/null 2>&1; then
-    echo "notify: send failed: $RESP" >&2
-    exit 1
-  fi
-done
+}
 
-record_direct
+too_large() { [ "$HTTP" = 413 ] || [[ "$LAST_ERR" == *"Discord code 40005"* ]]; }
+
+upload_why() {
+  if too_large; then
+    printf 'too large for Discord — %s. The limit is 10 MB per file, more only in a boosted server: compress it, or serve it from this host and send a link' "$LAST_ERR"
+  else
+    printf 'the upload failed — %s' "$LAST_ERR"
+  fi
+}
+
+# Upload a group of files as one message. When Discord says the request is
+# too large, try the files one by one, so a single big one doesn't keep the
+# rest from arriving. 0 only when the group — and with it <content> — went
+# out as one message.
+upload_group() { # content file…
+  local content="$1" f why
+  shift
+  if upload "$content" "$@"; then
+    for f in "$@"; do SENT_NAMES+=("$(attach_name "$f") ($(human_size "$(file_size "$f")"))"); done
+    return 0
+  fi
+  if [ $# -gt 1 ] && too_large; then
+    for f in "$@"; do
+      if upload "" "$f"; then SENT_NAMES+=("$(attach_name "$f") ($(human_size "$(file_size "$f")"))")
+      else fail_file "$f" "$(upload_why)"; fi
+    done
+    return 1
+  fi
+  why="$(upload_why)"
+  for f in "$@"; do fail_file "$f" "$why"; done
+  return 1
+}
+
+send_with_files() { # message file…
+  local msg="$1" f size ok=() text_sent=0 content group i note="" final="" names where rc=0
+  shift
+
+  # What cannot be sent is set aside with its reason — never a reason to drop
+  # the message.
+  for f in "$@"; do
+    [[ "$f" == /* ]] || f="$PWD/$f"
+    if [ ! -e "$f" ]; then fail_file "$f" "there is no such file"
+    elif [ ! -f "$f" ]; then fail_file "$f" "it is not a regular file"
+    elif [ ! -r "$f" ]; then fail_file "$f" "it is not readable"
+    else
+      size="$(file_size "$f")"
+      if [ "${size:-0}" -eq 0 ]; then fail_file "$f" "the file is empty (0 bytes)"
+      elif [ "$size" -gt $((MAX_FILE_MB * 1048576)) ]; then
+        fail_file "$f" "at $(human_size "$size") it is over the $MAX_FILE_MB MB Discord takes even in a fully boosted server (10 MB otherwise): compress it, or serve it from this host and send a link"
+      else ok+=("$f"); fi
+    fi
+  done
+
+  if [ ${#ok[@]} -gt 0 ]; then
+    if [ -n "$TARGET_ERR" ]; then
+      for f in "${ok[@]}"; do fail_file "$f" "not sent — $TARGET_ERR"; done
+    elif ! { load_token && resolve_channel; }; then
+      for f in "${ok[@]}"; do fail_file "$f" "not sent — $LAST_ERR"; done
+    else
+      # The message rides on the first group; one too long for a single
+      # Discord message follows the files as text instead.
+      content="$msg"
+      [ "${#msg}" -le "$MAX_CHUNK" ] || content=""
+      for ((i = 0; i < ${#ok[@]}; i += FILES_PER_MESSAGE)); do
+        group=("${ok[@]:i:FILES_PER_MESSAGE}")
+        if upload_group "$content" "${group[@]}" && [ -n "$content" ]; then text_sent=1; fi
+        content=""
+      done
+    fi
+  fi
+
+  if [ ${#SENT_NAMES[@]} -gt 0 ]; then
+    names="$(printf '%s, ' "${SENT_NAMES[@]}")"
+    names="${names%, }"
+    if [ "$text_sent" = 1 ]; then record_direct "$msg"$'\n'"[attached: $names]"
+    else record_direct "[attached: $names]"; fi
+    where="the owner's DM"
+    [ "$EXPLICIT_CHANNEL" = 0 ] || where="channel $CHANNEL_ID"
+    [ "$DRY_RUN" = 1 ] || echo "notify: sent $names to $where (message $MSG_ID)"
+  fi
+
+  if [ ${#FAIL_PATHS[@]} -gt 0 ]; then
+    rc=3
+    note="⚠️ **${#FAIL_PATHS[@]} file(s) could not be attached** — still on the host:"
+    for ((i = 0; i < ${#FAIL_PATHS[@]}; i++)); do
+      f="$(printf '%s' "${FAIL_PATHS[i]}" | tr '\140' "'")" # no backticks inside the code span
+      note+=$'\n'"- \`$f\` — ${FAIL_WHYS[i]}"
+      err "NOT attached: ${FAIL_PATHS[i]} — ${FAIL_WHYS[i]}"
+    done
+  fi
+  [ "$text_sent" = 1 ] || final="$msg"
+  if [ -n "$note" ]; then final="${final:+$final$'\n\n'}$note"; fi
+  if [ -n "$final" ]; then
+    deliver "$final" || return 1
+    [ "$rc" = 0 ] || err "the message was posted with a warning in place of the missing file(s)"
+  fi
+  return "$rc"
+}
+
+# ── main ──────────────────────────────────────────────────────────────
+
+main() {
+  local msg_args=() files=() msg
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --channel)
+        # A missing or non-numeric id (an unset $CH in a detached command…)
+        # must not eat the next option, and must not sink the message.
+        if [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; then
+          CHANNEL_ID="$2"; EXPLICIT_CHANNEL=1; shift 2
+        else
+          TARGET_ERR="--channel was given without a channel id (got '${2-}')"
+          if [ $# -ge 2 ] && [[ "$2" != -* ]]; then shift 2; else shift; fi
+        fi ;;
+      --file)
+        [ $# -ge 2 ] || { err "--file needs a path"; exit 1; }
+        files+=("$2"); shift 2 ;;
+      --file=*)  files+=("${1#--file=}"); shift ;;
+      --md)      shift ;; # no-op: Discord is Markdown-native
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *)         msg_args+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#msg_args[@]} -gt 0 ]; then
+    msg="${msg_args[*]}"
+  elif [ ${#files[@]} -gt 0 ] && [ -t 0 ]; then
+    msg="" # files need no message; don't wait on a terminal for one
+  else
+    msg="$(cat)"
+  fi
+  # Whitespace-only counts as no message. (Glob match, not ${msg//…/}
+  # substitution: the latter is quadratic in bash and hangs for minutes on
+  # large piped input.)
+  [[ "$msg" == *[![:space:]]* ]] || msg=""
+  # Nothing to say and nothing to attach → silent no-op, so piped callers
+  # that output nothing on quiet runs don't error.
+  if [ -z "$msg" ] && [ ${#files[@]} -eq 0 ]; then
+    exit 0
+  fi
+
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/notify.XXXXXX")" || { err "could not create a temp dir"; exit 1; }
+  trap 'rm -rf "$TMP"' EXIT
+
+  if [ ${#files[@]} -gt 0 ]; then
+    send_with_files "$msg" "${files[@]}"
+  else
+    deliver "$msg"
+  fi
+}
+
+main "$@"; exit

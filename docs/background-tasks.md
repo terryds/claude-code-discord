@@ -89,7 +89,32 @@ context for the next turn in that conversation — you will see it as an FYI
 when the user replies to it. If the delivery itself fails (Discord down, a
 wrong channel id), the task is flagged; `bin/bg list` shows
 `[outcome was NOT delivered to Discord]` and the relay tells the next agent
-turn so the user still hears about it.
+turn so the user still hears about it. When only the task's channel is the
+problem, `bin/notify` also sends the report to the owner's DM, marked as
+undelivered.
+
+## Posting a result file
+
+When the point of the task is a file (a render, an export, a chart), post it
+as the command's last step with `bin/notify --file`, and start the task with
+`--quiet` — the message carrying the file is the success message:
+
+```bash
+N="$PWD/bin/notify"
+bin/bg start ep12-render --quiet --channel $CH --cwd ~/video -- \
+  "bash render.sh ep12 && '$N' --channel $CH --file out/ep12.mp4 'Episode 12 is rendered; 2:31 long'"
+```
+
+- Never upload with your own `curl -F` or script; `bin/notify` is the one
+  supported way (`bin/notify --help`, and "Sending files" in `AGENTS.md`).
+- `bin/notify`'s exit status is the task's. A file that could not be attached
+  (Discord takes 10 MB per file unless the server is boosted) still gets the
+  text posted, with a warning naming the file and its path on the host —
+  and exit 3, so `bin/bg` reports the task as failed with notify's error
+  lines. Nothing is lost and nobody is left waiting; the next turn decides how
+  the user gets the file (compress it, or serve it and send a link).
+- Expand the channel id while your turn is alive (`$CH` inside double
+  quotes, as above), so the detached command carries the id itself.
 
 ## Looking at tasks
 
