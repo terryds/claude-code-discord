@@ -84,27 +84,72 @@ export function updateInfo(): {
   };
 }
 
-/** git fetch + how far behind upstream we are. Network call — user-triggered. */
-export function checkForUpdates():
-  | { ok: true; behind: number; commits: CommitInfo[] }
-  | { ok: false; error: string } {
-  const fetch = Bun.spawnSync(['git', 'fetch', '--quiet'], { cwd: REPO_DIR });
-  if (fetch.exitCode !== 0) {
-    return { ok: false, error: `git fetch failed: ${fetch.stderr.toString().trim() || 'unknown error'}` };
-  }
-  const upstream = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']) || 'origin/main';
-  const behindRaw = git(['rev-list', '--count', `HEAD..${upstream}`]);
-  if (behindRaw === null) return { ok: false, error: `Cannot compare against ${upstream}.` };
-  const behind = Number(behindRaw) || 0;
-  const commits: CommitInfo[] = [];
-  if (behind > 0) {
-    const log = git(['log', `HEAD..${upstream}`, '--format=%h\t%s', '-n', '10']) || '';
-    for (const line of log.split('\n').filter(Boolean)) {
-      const [sha, subject] = line.split('\t');
-      commits.push({ sha, subject });
+export type UpdateCheckResult =
+  | {
+      ok: true;
+      behind: number;
+      /** The newest commits we are missing (up to 10, newest first). */
+      commits: CommitInfo[];
+      /** Short sha of the upstream head — identifies "this update". */
+      latest: string | null;
     }
+  | { ok: false; error: string };
+
+const FETCH_TIMEOUT_MS = 30_000;
+
+/** One git call that does not block the server while it runs. */
+async function gitAsync(
+  args: string[],
+  cwd: string,
+  timeout?: number
+): Promise<{ ok: boolean; out: string; err: string }> {
+  try {
+    const p = Bun.spawn(['git', ...args], {
+      cwd,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      // Never sit waiting for a credential prompt nobody will answer.
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      ...(timeout ? { timeout } : {}),
+    });
+    const [out, err, code] = await Promise.all([
+      new Response(p.stdout).text(),
+      new Response(p.stderr).text(),
+      p.exited,
+    ]);
+    if (code !== 0 && p.signalCode) return { ok: false, out: '', err: 'timed out' };
+    return { ok: code === 0, out: out.trim(), err: err.trim() };
+  } catch (e) {
+    return { ok: false, out: '', err: e instanceof Error ? e.message : String(e) };
   }
-  return { ok: true, behind, commits };
+}
+
+/**
+ * git fetch + how far behind upstream we are. A network call, so it runs
+ * without blocking the server (the update watcher calls it on a timer) and
+ * gives up after 30 s. `cwd` is the checkout to look at — the relay's own.
+ */
+export async function checkForUpdates(cwd: string = REPO_DIR): Promise<UpdateCheckResult> {
+  const fetch = await gitAsync(['fetch', '--quiet'], cwd, FETCH_TIMEOUT_MS);
+  if (!fetch.ok) return { ok: false, error: `git fetch failed: ${fetch.err || 'unknown error'}` };
+  const tracked = await gitAsync(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], cwd);
+  const upstream = (tracked.ok && tracked.out) || 'origin/main';
+  const count = await gitAsync(['rev-list', '--count', `HEAD..${upstream}`], cwd);
+  if (!count.ok) return { ok: false, error: `Cannot compare against ${upstream}.` };
+  const behind = Number(count.out) || 0;
+  const commits: CommitInfo[] = [];
+  let latest: string | null = null;
+  if (behind > 0) {
+    const log = await gitAsync(['log', `HEAD..${upstream}`, '--format=%h\t%s', '-n', '10'], cwd);
+    for (const line of log.out.split('\n').filter(Boolean)) {
+      const [sha, ...subject] = line.split('\t');
+      commits.push({ sha: sha!, subject: subject.join('\t') });
+    }
+    const head = await gitAsync(['rev-parse', '--short', upstream], cwd);
+    latest = head.ok && head.out ? head.out : (commits[0]?.sha ?? null);
+  }
+  return { ok: true, behind, commits, latest };
 }
 
 /** Kick off bin/safe-update-relay, detached so it survives the pm2 restart. */
