@@ -30,6 +30,7 @@ import {
 } from './jobs.ts';
 import { fetchBookmarkMeta } from './bookmark-meta.ts';
 import {
+  discordApi,
   getBotInfo,
   getApplicationId,
   getDiscordConfig,
@@ -65,8 +66,11 @@ import { updateInfo, checkForUpdates, startUpdate } from './updater.ts';
 import { getCachedMcp, refreshMcp, listPlugins, checkRequiredSkills } from './capabilities.ts';
 import { listSkills } from './skills.ts';
 import { memoriesReport } from './memories.ts';
+import { botIdFromToken, replaceBotToken, tokenHint } from './discord-token.ts';
 import {
   startListener,
+  syncListener,
+  getConnectedBot,
   isRelayEnabled,
   setRelayEnabled,
   setCaptureMode,
@@ -305,14 +309,28 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
 
   if (p === '/status' && m === 'GET') {
     const cfg = getDiscordConfig();
-    const bot = cfg.botToken
-      ? await getBotInfo(cfg.botToken).then((r) => (r.ok ? r.bot : null))
-      : null;
+    const info = cfg.botToken ? await getBotInfo(cfg.botToken) : null;
+    const bot = info?.ok ? info.bot : null;
+    // Remember the name, so the dashboard can still say which bot this is
+    // once Discord stops accepting the token.
+    if (bot && getSetting('discord_bot_username') !== bot.username) {
+      setSetting('discord_bot_username', bot.username);
+    }
     const appId = cfg.botToken ? await getApplicationId() : null;
     return json({
       onboarded: isOnboarded(),
       bot_token_set: Boolean(cfg.botToken),
       bot,
+      // The token itself never leaves the server — only its last characters.
+      token_hint: cfg.botToken ? tokenHint(cfg.botToken) : null,
+      // Discord answered 401: the token was reset or revoked.
+      token_rejected: Boolean(info && !info.ok && info.status === 401),
+      bot_error: info && !info.ok ? info.error : null,
+      bot_id: bot?.id ?? (cfg.botToken ? botIdFromToken(cfg.botToken) : null),
+      bot_username: bot?.username ?? getSetting('discord_bot_username'),
+      // The gateway connection that receives messages (REST working is not enough).
+      listening: getConnectedBot() !== null,
+      app_id: appId,
       invite_url: appId ? inviteUrl(appId) : null,
       owner_id: cfg.ownerId,
       owner_username: getSetting('discord_owner_username'),
@@ -450,6 +468,59 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
     const appId = await getApplicationId(token);
     if (appId) setSetting('discord_app_id', appId);
     return json({ ok: true, bot: r.bot, invite_url: appId ? inviteUrl(appId) : null });
+  }
+
+  // Replace the bot token after onboarding (it was reset in the Developer
+  // Portal, or the relay should run as another bot) without the "Reset
+  // everything" that used to be the only way. What is kept and what is
+  // replaced: server/discord-token.ts.
+  if (p === '/discord/token' && m === 'POST') {
+    if (!isOnboarded()) return err(409, 'Finish onboarding first');
+    const body = await readBody<{ token?: unknown; allow_switch?: unknown }>(req);
+    const r = await replaceBotToken(
+      typeof body.token === 'string' ? body.token : '',
+      { allowSwitch: body.allow_switch === true },
+      {
+        get: getSetting,
+        set: setSetting,
+        del: deleteSetting,
+        lookup: async (token) => {
+          const info = await getBotInfo(token);
+          if (!info.ok) return { ok: false, error: info.error, rejected: info.status === 401 };
+          const app = await discordApi<{ id: string }>('GET', '/applications/@me', undefined, token);
+          return { ok: true, bot: info.bot, appId: app.ok ? app.data.id : null };
+        },
+        openDm: async (userId, token) => {
+          const dm = await discordApi<{ id: string }>(
+            'POST',
+            '/users/@me/channels',
+            { recipient_id: userId },
+            token
+          );
+          return dm.ok ? dm.data.id : null;
+        },
+        dmSessionKey,
+      }
+    );
+    if (!r.ok) return err(r.status, r.error);
+    if (!r.applied) return json({ applied: false, reason: r.reason, current: r.current, bot: r.bot });
+    // Reconnect now rather than at the watchdog's next tick. Forced when the
+    // same token was pasted again: that is someone trying to revive a
+    // connection that went dead.
+    void syncListener({ force: r.unchanged }).catch((e) =>
+      console.error('[discord] reconnect after token change:', e)
+    );
+    console.log(
+      `[discord] bot token ${r.unchanged ? 're-applied' : 'replaced'} from the dashboard — @${r.bot.username}` +
+        (r.switched ? ' (switched to a different bot)' : '')
+    );
+    return json({
+      applied: true,
+      unchanged: r.unchanged,
+      switched: r.switched,
+      bot: r.bot,
+      invite_url: r.app_id ? inviteUrl(r.app_id) : null,
+    });
   }
 
   if (p === '/onboarding/start-capture' && m === 'POST') {

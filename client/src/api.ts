@@ -73,6 +73,18 @@ export type Status = {
   onboarded: boolean;
   bot_token_set: boolean;
   bot: BotInfo | null;
+  /** Last characters of the stored bot token ("••••abcd") — the token itself is never sent. */
+  token_hint: string | null;
+  /** Discord answered 401 for the stored token: it was reset or revoked. */
+  token_rejected: boolean;
+  /** Why `bot` is null, when Discord could not be asked or said no. */
+  bot_error: string | null;
+  /** Known even when the token is rejected (read from the token / remembered). */
+  bot_id: string | null;
+  bot_username: string | null;
+  /** The gateway connection that receives messages is up. */
+  listening: boolean;
+  app_id: string | null;
   invite_url: string | null;
   owner_id: string | null;
   owner_username: string | null;
@@ -82,6 +94,22 @@ export type Status = {
   effort: EffortLevel | null;
   auth: AuthConfig;
 };
+
+export type ReplaceTokenResult =
+  /** A valid token of another bot — nothing changed; resend with allow_switch to go ahead. */
+  | {
+      applied: false;
+      reason: 'different_bot';
+      current: { id: string | null; username: string | null };
+      bot: BotInfo;
+    }
+  | {
+      applied: true;
+      unchanged: boolean;
+      switched: boolean;
+      bot: BotInfo;
+      invite_url: string | null;
+    };
 
 export type SkillInfo = {
   name: string;
@@ -280,6 +308,11 @@ export const api = {
     request<{ ok: true; bot: BotInfo; invite_url: string | null }>('/onboarding/save-token', {
       method: 'POST',
       body: JSON.stringify({ token }),
+    }),
+  replaceToken: (token: string, allowSwitch = false) =>
+    request<ReplaceTokenResult>('/discord/token', {
+      method: 'POST',
+      body: JSON.stringify({ token, allow_switch: allowSwitch }),
     }),
   startCapture: () =>
     request<{ ok: true }>('/onboarding/start-capture', { method: 'POST' }),
