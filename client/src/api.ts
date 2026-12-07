@@ -203,6 +203,8 @@ export type UpdateInfo = {
   managed: boolean;
   running: boolean;
   state: UpdateState | null;
+  /** DM the owner when a newer version is available (checked every 6 hours). */
+  notices: boolean;
 };
 
 export type UpdateCheck = { ok: true; behind: number; commits: CommitInfo[] };
@@ -404,6 +406,11 @@ export const api = {
   updateInfo: () => request<UpdateInfo>('/update/info'),
   updateCheck: () => request<UpdateCheck>('/update/check', { method: 'POST' }),
   updateRun: () => request<{ ok: true }>('/update/run', { method: 'POST' }),
+  setUpdateNotices: (enabled: boolean) =>
+    request<{ ok: true; notices: boolean }>('/update/notices', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
   resetSession: () => request<{ ok: true }>('/reset-session', { method: 'POST' }),
   messages: (limit = 50) =>
     request<{ messages: MessageLogEntry[] }>(`/messages?limit=${limit}`),

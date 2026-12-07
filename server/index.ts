@@ -62,7 +62,21 @@ import {
   cancelClaudeLogin,
   claudeLoginStatus,
 } from './claude-login.ts';
-import { updateInfo, checkForUpdates, startUpdate } from './updater.ts';
+import {
+  updateInfo,
+  checkForUpdates,
+  startUpdate,
+  currentVersion,
+  isPm2Managed,
+  isUpdateRunning,
+} from './updater.ts';
+import {
+  checkAndAnnounce,
+  UPDATE_CHECK_MS,
+  UPDATE_FIRST_CHECK_MS,
+  type UpdateWatchOutcome,
+} from './update-watch.ts';
+import { getDashboardUrl } from './dashboard-url.ts';
 import { getCachedMcp, refreshMcp, listPlugins, checkRequiredSkills } from './capabilities.ts';
 import { listSkills } from './skills.ts';
 import { memoriesReport } from './memories.ts';
@@ -673,13 +687,23 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
   // Self-update: version info, remote check (git fetch), and launch of
   // bin/safe-update-relay (detached — it restarts this process via pm2).
   if (p === '/update/info' && m === 'GET') {
-    return json(updateInfo());
+    return json({ ...updateInfo(), notices: updateNoticesEnabled() });
   }
 
   if (p === '/update/check' && m === 'POST') {
-    const r = checkForUpdates();
+    const r = await checkForUpdates();
     if (!r.ok) return err(502, r.error);
     return json(r);
+  }
+
+  // The "DM me when an update is available" switch.
+  if (p === '/update/notices' && m === 'POST') {
+    const body = await readBody<{ enabled?: unknown }>(req);
+    if (typeof body.enabled !== 'boolean') return err(400, 'enabled must be true or false');
+    setSetting(UPDATE_NOTICES_KEY, body.enabled ? '1' : '0');
+    // Switched on: look now instead of leaving it to the next 6-hourly check.
+    if (body.enabled) void runUpdateWatch();
+    return json({ ok: true, notices: body.enabled });
   }
 
   if (p === '/update/run' && m === 'POST') {
@@ -925,9 +949,68 @@ function serveStatic(url: URL): Response {
   return new Response(data, { headers: { 'Content-Type': ct } });
 }
 
+// ── Update notices ──────────────────────────────────────────────────
+//
+// Every 6 hours: is the checkout behind? Then DM the owner once per new
+// version, telling them to send /update. The rules are in update-watch.ts;
+// this is the wiring to the database and Discord.
+
+const UPDATE_NOTICES_KEY = 'update_notices'; // '0' = off; on by default
+const UPDATE_ANNOUNCED_KEY = 'update_notice_sha';
+
+function updateNoticesEnabled(): boolean {
+  return getSetting(UPDATE_NOTICES_KEY) !== '0';
+}
+
+async function runUpdateWatch(): Promise<UpdateWatchOutcome | null> {
+  try {
+    const outcome = await checkAndAnnounce({
+      enabled: updateNoticesEnabled,
+      managed: isPm2Managed,
+      updateRunning: isUpdateRunning,
+      check: () => checkForUpdates(),
+      currentSha: () => currentVersion()?.sha ?? null,
+      announced: () => getSetting(UPDATE_ANNOUNCED_KEY),
+      setAnnounced: (sha) => setSetting(UPDATE_ANNOUNCED_KEY, sha),
+      dashboardUrl: getDashboardUrl,
+      send: async (text, context) => {
+        if (!isOnboarded()) return null;
+        const dm = await ownerDmChannelId();
+        if (!dm) return null;
+        const r = await sendDiscord(dm, text, { suppressEmbeds: true });
+        logMessage({
+          direction: 'out',
+          text: `[update-watch] ${text}`,
+          session_id: null,
+          ok: r.ok,
+          error: r.ok ? null : (r.error ?? null),
+        });
+        if (r.ok) {
+          addPendingContext({
+            source: 'update-watch',
+            kind: 'update available',
+            text: context,
+            sessionKey: dmSessionKey(dm),
+          });
+        }
+        return { ok: r.ok, error: r.ok ? undefined : (r.error ?? undefined) };
+      },
+    });
+    if (outcome === 'announced' || outcome === 'send-failed' || outcome === 'check-failed') {
+      console.log(`[update-watch] ${outcome}`);
+    }
+    return outcome;
+  } catch (e) {
+    console.error('[update-watch] check failed:', e);
+    return null;
+  }
+}
+
 startListener();
 startJobScheduler();
 startAuthExpiryWatch();
+setTimeout(() => void runUpdateWatch(), UPDATE_FIRST_CHECK_MS);
+setInterval(() => void runUpdateWatch(), UPDATE_CHECK_MS);
 
 const fetchHandler = async (req: Request, server?: RequestIPServer) => {
   const url = new URL(req.url);

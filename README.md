@@ -204,6 +204,10 @@ pm2 restart claude-code-discord-coworker
 
 Your bot token, owner link, allowlist, channel modes, and sessions live in `data/app.db` — they survive restarts and code updates.
 
+### Update notices
+
+Under pm2, the relay checks for a newer version every 6 hours (`git fetch`, then a comparison with the branch it tracks) and, when the checkout is behind, DMs the owner: how many commits behind, what is new, and to send `/update` (or use **Update now** on the dashboard). You get one message per new version — nothing more until upstream moves again — and a notice that could not be delivered is retried at the next check. It never updates by itself: an update restarts the relay, and when that happens stays your call. Switch the notices off with **DM me when an update is available** in the dashboard's Updates card.
+
 ### Updating from Discord
 
 If you ask the relayed agent itself to update the project, a plain `pm2 restart` kills the process hosting the conversation mid-reply. The repo ships [`bin/safe-update-relay`](bin/safe-update-relay): it detaches, delays briefly, runs `git pull` → `bun install` (if deps changed) → `bun run build` → `pm2 restart`, waits for the process to come back online, and DMs you the result. A failed pull/build aborts before the restart. The `/update` command and the dashboard's Updates card both use it.

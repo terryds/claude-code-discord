@@ -899,6 +899,17 @@ function UpdateCard() {
     }
   };
 
+  const toggleNotices = async (enabled: boolean) => {
+    setError(null);
+    setInfo((i) => (i ? { ...i, notices: enabled } : i));
+    try {
+      await api.setUpdateNotices(enabled);
+    } catch (e) {
+      setInfo((i) => (i ? { ...i, notices: !enabled } : i));
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const runUpdate = async () => {
     if (!confirm('Pull the latest version, rebuild, and restart the relay?')) return;
     setError(null);
@@ -1017,6 +1028,23 @@ function UpdateCard() {
           )}
           {outcome && <p className="text-zinc-500 text-xs">{outcome}</p>}
         </>
+      )}
+
+      {info && (
+        <label className="flex items-start gap-2 border-t border-zinc-800 pt-3 text-xs text-zinc-400 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={info.notices}
+            onChange={(e) => toggleNotices(e.target.checked)}
+            className="mt-0.5 accent-blue-600"
+          />
+          <span>
+            <span className="text-zinc-200">DM me when an update is available.</span> The relay
+            checks every 6 hours and messages the owner once per new version. It never updates by
+            itself.
+            {!info.managed && ' (Inactive here: the relay is not running under pm2.)'}
+          </span>
+        </label>
       )}
 
       {error && <p className="text-red-400">{error}</p>}
