@@ -273,7 +273,7 @@ describe('when a file cannot be attached, the message still arrives', () => {
     expect(posts[0]!.content).toStartWith('Episode 12 is rendered; enjoy\n\n⚠️ **1 file(s) could not be attached**');
     expect(posts[0]!.content).toContain(`\`${f.path}\``);
     expect(posts[0]!.content).toContain('Request entity too large (HTTP 413, Discord code 40005)');
-    expect(posts[0]!.content).toContain('10 MB per file');
+    expect(posts[0]!.content).toContain('about 20 MB per file');
     expect(r.err).toContain(`NOT attached: ${f.path}`);
   });
 

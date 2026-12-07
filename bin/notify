@@ -27,10 +27,12 @@
 # Files, and what happens when one cannot be attached:
 #   The message and its files go out as ONE Discord message (files in groups
 #   of 10; a message over 1900 chars follows the files as text). Discord
-#   accepts 10 MB per file — more only in boosted servers — and decides that
-#   itself, so a file that is missing, empty, too large or refused does NOT
-#   take the message down with it: the text is still posted, followed by a
-#   warning that names each file left behind, why, and its path on this host.
+#   caps the size of a file — about 20 MB in an unboosted server (measured
+#   Dec 2026: 20 MB accepted, 21 MB refused; boosted servers take more) — and
+#   decides that itself, so notify does not guess: it tries, and a file that
+#   is missing, empty, too large or refused does NOT take the message down
+#   with it: the text is still posted, followed by a warning that names each
+#   file left behind, why, and its path on this host.
 #   notify then exits 3 and says the same on stderr.
 #
 # A message that cannot be posted to its --channel at all (wrong id, no
@@ -335,7 +337,7 @@ too_large() { [ "$HTTP" = 413 ] || [[ "$LAST_ERR" == *"Discord code 40005"* ]]; 
 
 upload_why() {
   if too_large; then
-    printf 'too large for Discord — %s. The limit is 10 MB per file, more only in a boosted server: compress it, or serve it from this host and send a link' "$LAST_ERR"
+    printf 'too large for Discord — %s. Its limit is about 20 MB per file unless the server is boosted: compress it, or serve it from this host and send a link' "$LAST_ERR"
   else
     printf 'the upload failed — %s' "$LAST_ERR"
   fi
@@ -379,7 +381,7 @@ send_with_files() { # message file…
       size="$(file_size "$f")"
       if [ "${size:-0}" -eq 0 ]; then fail_file "$f" "the file is empty (0 bytes)"
       elif [ "$size" -gt $((MAX_FILE_MB * 1048576)) ]; then
-        fail_file "$f" "at $(human_size "$size") it is over the $MAX_FILE_MB MB Discord takes even in a fully boosted server (10 MB otherwise): compress it, or serve it from this host and send a link"
+        fail_file "$f" "at $(human_size "$size") it is over the $MAX_FILE_MB MB this tool will try to upload, and far over the roughly 20 MB Discord takes: compress it, or serve it from this host and send a link"
       else ok+=("$f"); fi
     fi
   done

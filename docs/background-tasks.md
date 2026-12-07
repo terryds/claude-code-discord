@@ -108,7 +108,7 @@ bin/bg start ep12-render --quiet --channel $CH --cwd ~/video -- \
 - Never upload with your own `curl -F` or script; `bin/notify` is the one
   supported way (`bin/notify --help`, and "Sending files" in `AGENTS.md`).
 - `bin/notify`'s exit status is the task's. A file that could not be attached
-  (Discord takes 10 MB per file unless the server is boosted) still gets the
+  (Discord takes about 20 MB per file unless the server is boosted) still gets the
   text posted, with a warning naming the file and its path on the host —
   and exit 3, so `bin/bg` reports the task as failed with notify's error
   lines. Nothing is lost and nobody is left waiting; the next turn decides how

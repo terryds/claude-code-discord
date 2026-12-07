@@ -179,10 +179,12 @@ bin/discord send $CH --file shot.png "How it looks now"                # same to
   answered 400, the script threw the answer away, and nobody was told.
   `bin/notify` builds the upload so that no text or file name can break it,
   and reads Discord's answer.
-- **Discord takes 10 MB per file** (more only in a boosted server), and
-  rendered video is often bigger. Check the size first (`ls -lh`); over the
-  limit, compress it (`ffmpeg -crf …`, a smaller resolution) or serve it
-  from this host and send a link (reachable-URL rules below).
+- **Discord takes about 20 MB per file** (more only in a boosted server),
+  and rendered video is often bigger. Check the size first (`ls -lh`); over
+  the limit, compress it (`ffmpeg -crf …`, a smaller resolution) or serve it
+  from this host and send a link (reachable-URL rules below). Discord may
+  rename an attachment (a non-ASCII file name becomes a hash) — give result
+  files plain ASCII names.
 - **A file that cannot be attached does not take the message down with it.**
   Missing, empty, too large, refused by Discord — the text is still posted,
   followed by a warning naming each file left behind, why, and its path on

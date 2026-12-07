@@ -269,7 +269,7 @@ Images, audio, video, and any other file you attach are downloaded to `data/inco
 The agent's reply is text; to post a file with a message (a chart, a screenshot, a rendered video) it uses `bin/notify --file <path> [--channel <id>] "text"` (also reachable as `bin/discord send <channel> --file …`). It exists so that agents stop writing one-off `curl -F` uploads, which fail quietly — a `;` in the message once truncated the JSON, Discord answered 400, and a finished video sat unposted for over an hour. What the tool guarantees:
 
 - **The upload cannot be broken by its content.** The message travels as a JSON part read from stdin and file names are quoted, so no text or file name is ever parsed as a `curl` option.
-- **A file that cannot be attached does not sink the message.** Discord takes 10 MB per file (more only in boosted servers) and decides that itself; when a file is missing, empty, too large or refused, the text is still posted, followed by a warning naming each file left behind, the reason, and its path on the host. Exit code 3, same explanation on stderr.
+- **A file that cannot be attached does not sink the message.** Discord takes about 20 MB per file (more in boosted servers) and decides that itself; when a file is missing, empty, too large or refused, the text is still posted, followed by a warning naming each file left behind, the reason, and its path on the host. Exit code 3, same explanation on stderr.
 - **A channel that cannot be posted to does not swallow the result.** The message goes to the owner's DM instead, marked as undelivered (exit code 1).
 - A sent file is recorded like any other notification: a row in the dashboard feed and an FYI for the agent's next turn in that conversation.
 
