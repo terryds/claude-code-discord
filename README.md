@@ -9,7 +9,7 @@ A tiny relay that forwards Discord messages to [Claude Code](https://docs.claude
 - **Allowlist** — only approved Discord users can drive the agent; the person who completes onboarding becomes the owner
 - **Commands both ways** — plain text (`/stop`, `/new_session`, …) and native slash commands with autocomplete and ephemeral replies
 - **Model & effort switch** — pick the Claude model (`fable`/`opus`/`sonnet`/`haiku` or any full id) and reasoning effort from the dashboard or `/model` / `/effort`
-- **Agent Discord tools** — the agent can search members, read channels, send messages, create threads, and react via `bin/discord` ("mention Andi and tell him…") 
+- **Agent Discord tools** — the agent can search members, read channels, send messages and files, create threads, and react via `bin/discord` ("mention Andi and tell him…") 
 - **Capabilities page** — read-only inventory of what the host's Claude Code can reach: MCP servers with live health, skills (project, personal, plugin), and installed plugins
 - **Memories page** — what Claude Code remembers on the host: its auto-saved memories for the relay's project, the instruction files (CLAUDE.md / AGENTS.md / rules) it reads every run, and memory folders of other projects
 - **Scheduled jobs** — ask the agent to "watch X and alert me in #channel" and it writes a watcher script and registers it on a cron schedule with that channel as the delivery target; no billed agent turn per check (see `/jobs`, the dashboard card, and [docs/scheduled-jobs.md](docs/scheduled-jobs.md))
@@ -272,6 +272,17 @@ Related hardening: the relay hands the prompt to `claude -p` on **stdin**, not a
 ## Attachments
 
 Images, audio, video, and any other file you attach are downloaded to `data/incoming/<attachment_id>-<name>` and the local path (plus MIME type) is appended to the prompt — Claude reads images/text/PDFs with its `Read` tool and handles the rest with its own tools (ffmpeg, transcription, …). Discord's standard 25 MB upload limit applies. Files are not auto-deleted — wipe `data/incoming/` periodically if you don't want them around.
+
+### Sending files back
+
+The agent's reply is text; to post a file with a message (a chart, a screenshot, a rendered video) it uses `bin/notify --file <path> [--channel <id>] "text"` (also reachable as `bin/discord send <channel> --file …`). It exists so that agents stop writing one-off `curl -F` uploads, which fail quietly — a `;` in the message once truncated the JSON, Discord answered 400, and a finished video sat unposted for over an hour. What the tool guarantees:
+
+- **The upload cannot be broken by its content.** The message travels as a JSON part read from stdin and file names are quoted, so no text or file name is ever parsed as a `curl` option.
+- **A file that cannot be attached does not sink the message.** Discord takes about 20 MB per file (more in boosted servers) and decides that itself; when a file is missing, empty, too large or refused, the text is still posted, followed by a warning naming each file left behind, the reason, and its path on the host. Exit code 3, same explanation on stderr.
+- **A channel that cannot be posted to does not swallow the result.** The message goes to the owner's DM instead, marked as undelivered (exit code 1).
+- A sent file is recorded like any other notification: a row in the dashboard feed and an FYI for the agent's next turn in that conversation.
+
+Exit codes: `0` delivered in full · `3` message delivered, at least one file not attached · `1` not delivered to the target. `bin/notify --help` has the details and the env knobs.
 
 ## Notification gateway (`POST /api/notify`)
 

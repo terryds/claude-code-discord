@@ -47,7 +47,10 @@ bin/job add --name btc-alert --schedule "0 10 * * *" \
 
 - **stdout is the message.** Non-empty stdout (exit 0) is sent to the job's
   Discord channel as Markdown; empty stdout means "nothing to report" and
-  sends nothing. Never call `bin/notify` from a job script.
+  sends nothing. Never call `bin/notify` from a job script — with one
+  exception: stdout carries text only, so a job that has a **file** to post
+  (a chart, an export) sends it with
+  `bin/notify --channel <id> --file <path> "text"` and prints nothing.
 - **Prefer Bun scripts** (`run.ts` — `fetch` + `JSON` beat `curl | jq`);
   `.sh` runs under bash. The script runs with cwd = its own directory and a
   10-minute timeout (a timed-out run counts as a failure).
