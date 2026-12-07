@@ -190,19 +190,40 @@ export function getConnectedBot(): { id: string; username: string } | null {
   return botUser;
 }
 
+let syncing = false;
+
+/**
+ * Bring the gateway connection in line with the stored bot token: connect,
+ * reconnect with a new token, or disconnect when there is none. The watchdog
+ * runs this every 5 s; the dashboard's "Replace token" calls it right away so
+ * the bot is back within a moment instead of at the next tick. `force`
+ * reconnects even when the token is the one already in use.
+ *
+ * One at a time: two overlapping runs would each see the old client gone and
+ * each connect a new one. A call that finds one in flight returns at once —
+ * the next watchdog tick covers whatever it would have done.
+ */
+export async function syncListener(opts: { force?: boolean } = {}): Promise<void> {
+  if (syncing) return;
+  syncing = true;
+  try {
+    const token = getSetting('discord_bot_token');
+    if (token === clientToken && !opts.force) return;
+    await teardownClient();
+    clientToken = token;
+    if (token) await connect(token);
+  } finally {
+    syncing = false;
+  }
+}
+
 export function startListener(): void {
   if (watchdogStarted) return;
   watchdogStarted = true;
   console.log('[discord] listener watchdog started');
-  const tick = async () => {
-    const token = getSetting('discord_bot_token');
-    if (token === clientToken) return;
-    await teardownClient();
-    clientToken = token;
-    if (token) await connect(token);
-  };
+  const tick = () => syncListener().catch((e) => console.error('[discord] watchdog:', e));
   void tick();
-  setInterval(() => void tick().catch((e) => console.error('[discord] watchdog:', e)), 5000);
+  setInterval(() => void tick(), 5000);
   setInterval(
     () => void sweepStepDeletes().catch((e) => console.error('[discord] step sweep:', e)),
     STEP_DELETE_SWEEP_MS

@@ -14,6 +14,7 @@ import {
   type UpdateInfo,
 } from '../api';
 import { AgentAuth, AuthStatusStrip } from '../components/AgentAuth';
+import { DiscordConnectionCard, DiscordTokenStrip } from '../components/DiscordConnection';
 import { Nav } from '../components/Nav';
 
 type Props = { status: Status; onChange: () => void };
@@ -45,8 +46,9 @@ export function Dashboard({ status, onChange }: Props) {
   // Discord re-auth messages link to …/#auth; React renders after the browser's
   // own anchor jump, so do the scroll ourselves once the page is up.
   useEffect(() => {
-    if (window.location.hash === '#auth') {
-      document.getElementById('auth')?.scrollIntoView({ block: 'start' });
+    const id = window.location.hash.slice(1);
+    if (id === 'auth' || id === 'discord') {
+      document.getElementById(id)?.scrollIntoView({ block: 'start' });
     }
   }, []);
 
@@ -119,6 +121,8 @@ export function Dashboard({ status, onChange }: Props) {
                   </>
                 )}
               </>
+            ) : status.token_rejected ? (
+              'Bot offline — Discord rejected its token'
             ) : (
               'No bot connected'
             )}
@@ -158,6 +162,7 @@ export function Dashboard({ status, onChange }: Props) {
         </div>
       </header>
 
+      <DiscordTokenStrip status={status} />
       <AuthStatusStrip />
 
       {error && (
@@ -222,6 +227,13 @@ export function Dashboard({ status, onChange }: Props) {
             Clear bot token, owner link, and sessions.
           </div>
         </button>
+      </section>
+
+      <section id="discord" className="scroll-mt-6">
+        <h2 className="font-medium mb-3 text-sm uppercase tracking-wide text-zinc-400">
+          Discord connection
+        </h2>
+        <DiscordConnectionCard status={status} onChange={onChange} />
       </section>
 
       <section id="auth" className="scroll-mt-6">

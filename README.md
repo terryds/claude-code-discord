@@ -108,6 +108,15 @@ A subscription login has two lifetimes: the access token renews itself every few
 
 If a re-login every few weeks is still too much, `claude setup-token` mints a ~1-year token the relay can inject — at the cost of only covering relay-spawned runs, not plain `claude` on the host.
 
+## Replacing the bot token
+
+The dashboard's **Discord connection** card shows which bot the relay runs as, whether it is connected, and the last four characters of the stored token. **Replace token** swaps the token without the full **Reset everything**:
+
+- **You reset the token** (Developer Portal → your app → Bot → Reset Token). The old token stops working at once and the bot goes offline — so you cannot ask the agent to fix it over Discord; the dashboard is the way back in, and it shows a red banner while Discord rejects the stored token. Paste the new token: only the token changes. Owner, allowed users, channel modes and every conversation stay, and the bot reconnects within seconds, no restart.
+- **You want the relay to run as a different bot.** Paste that bot's token; because it belongs to another bot, the dashboard asks you to confirm the switch before anything changes (a token copied from the wrong app must not quietly move the relay). Owner, allowed users, channel modes and conversations are kept. The new bot has to be invited to your servers (the card has the invite link), and you DM the new bot from then on — your DM conversation with the agent carries over; other users' DM conversations start fresh.
+
+A token is checked with Discord before it is stored; a rejected or unverifiable one changes nothing. The token is never displayed or returned by the API — Discord shows it only once too, so if you no longer have it, reset it.
+
 ## Adding MCP servers, connectors and skills
 
 The dashboard's **Capabilities** page lists what the host's Claude Code can reach — MCP servers with live health, skills, plugins. It's read-only on purpose: you add things by asking over Discord, no SSH needed.
@@ -319,7 +328,7 @@ Claude is spawned with `--permission-mode bypassPermissions`: **every message th
 
 ### The dashboard has no built-in authentication
 
-Anyone who can open the dashboard URL can edit the allowlist, hit **Reset everything**, re-onboard with their own bot, and get shell. **Do not expose the port to the public internet directly.** Use an SSH tunnel, a private overlay (Tailscale), or a reverse proxy with auth. An exe.dev VM already does this: its proxy requires an exe.dev login by default (don't `share set-public` it).
+Anyone who can open the dashboard URL can edit the allowlist, hit **Reset everything**, re-onboard with their own bot (or point the relay at it with **Replace token**), and get shell. **Do not expose the port to the public internet directly.** Use an SSH tunnel, a private overlay (Tailscale), or a reverse proxy with auth. An exe.dev VM already does this: its proxy requires an exe.dev login by default (don't `share set-public` it).
 
 ### Prompt injection is a real risk
 
@@ -329,7 +338,7 @@ Because Claude runs with full shell access, prompt injection from any content th
 
 - **Discord**: every incoming/outgoing message goes through Discord's servers (they can read it). The bot connects *out* to Discord's gateway and REST API; nothing connects in.
 - **Claude**: Claude Code uses your local credentials and sends prompts to Anthropic's API.
-- **Dashboard**: no telemetry, no external calls. The bot token never leaves the server; the client only ever sees `bot_token_set: true|false`.
+- **Dashboard**: no telemetry, no external calls. The bot token never leaves the server; the client only ever sees `bot_token_set: true|false` and the token's last four characters (`token_hint`).
 
 ### Reporting issues
 

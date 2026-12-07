@@ -26,10 +26,13 @@ export function getDiscordConfig(): DiscordConfig {
 
 export type BotInfo = { id: string; username: string };
 
-const API = 'https://discord.com/api/v10';
+// DISCORD_API points REST at a stand-in server (tests, trying the dashboard
+// without a real bot). The gateway connection is not affected.
+const API = process.env.DISCORD_API || 'https://discord.com/api/v10';
 
 type Ok<T> = { ok: true; data: T };
-type Err = { ok: false; error: string };
+/** `status`: the HTTP status, when Discord answered at all (401 = bad token). */
+type Err = { ok: false; error: string; status?: number };
 
 /**
  * One REST call. Retries a 429 once after the advised delay; all other
@@ -69,7 +72,7 @@ export async function discordApi<T = unknown>(
     if (!res.ok) {
       const message =
         (data && (data.message || JSON.stringify(data).slice(0, 300))) || `HTTP ${res.status}`;
-      return { ok: false, error: `Discord ${res.status}: ${message}` };
+      return { ok: false, error: `Discord ${res.status}: ${message}`, status: res.status };
     }
     return { ok: true, data: data as T };
   }

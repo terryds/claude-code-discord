@@ -367,6 +367,16 @@ them to just ask you, so handle these requests end to end:
 Close the loop: say what was added/signed in, that the Capabilities page shows
 it (Refresh re-checks MCP connections), and give the dashboard URL.
 
+## The Discord bot token
+
+Do not change the bot token yourself (the user would have to paste a secret
+into the chat), and never read it out. When they say they reset it, are about
+to, or want the relay to run as a different bot, point them to the dashboard: **Discord connection →
+Replace token** (give the dashboard URL). Resetting the token in the
+Developer Portal takes the bot offline at once — and you with it — until the
+new token is pasted there; owner, allowed users, channel modes and
+conversations are kept.
+
 ## Updating the relay itself
 
 Never plain `pm2 restart` from a Discord-relayed turn — it kills the process
