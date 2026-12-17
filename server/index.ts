@@ -649,7 +649,6 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
 
   if (p === '/model' && m === 'POST') {
     const body = await readBody<{ model?: string; effort?: string }>(req);
-    if (body.model !== undefined) setModel(body.model);
     if (body.effort !== undefined) {
       const e = body.effort.trim();
       if (e && !isEffortLevel(e)) {
@@ -657,7 +656,14 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
       }
       setEffort(e);
     }
-    return json({ ok: true, model: getModel(), effort: getEffort() });
+    const sync = body.model === undefined ? null : setModel(body.model);
+    return json({
+      ok: true,
+      model: getModel(),
+      effort: getEffort(),
+      // Claude Code's settings file could not follow; the relay's setting did.
+      settings_error: sync && !sync.ok ? `${sync.path}: ${sync.error}` : null,
+    });
   }
 
   // How long streamed step messages stay in Discord before the relay deletes
