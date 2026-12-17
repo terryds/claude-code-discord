@@ -6,6 +6,7 @@
  * live, and return a final result. Conversations are continued by resuming a
  * session id.
  */
+import { writeClaudeModel, type SettingsSync } from './claude-settings.ts';
 import { getSetting, setSetting, deleteSetting } from './db.ts';
 
 export const ENGINE_LABEL = 'Claude Code';
@@ -227,6 +228,10 @@ export function authEnv(): Record<string, string> {
 // Global settings passed to `claude -p` as --model / --effort. Empty/absent
 // means "let the CLI use its own default". Changing them does NOT reset
 // sessions — the next turn just runs with the new flags.
+//
+// The model is also written to Claude Code's own settings file, for the runs on
+// this host the relay does not start (see claude-settings.ts). --model is still
+// passed: a resumed session keeps the model it started with otherwise.
 
 const MODEL_KEY = 'claude_model';
 const EFFORT_KEY = 'claude_effort';
@@ -246,10 +251,12 @@ export function getModel(): string | null {
   return v && v.trim() ? v.trim() : null;
 }
 
-export function setModel(model: string): void {
+/** Empty clears. The relay's own setting is saved even if the file write fails. */
+export function setModel(model: string): SettingsSync {
   const m = model.trim();
   if (m) setSetting(MODEL_KEY, m);
   else deleteSetting(MODEL_KEY);
+  return writeClaudeModel(m || null);
 }
 
 export function getEffort(): EffortLevel | null {

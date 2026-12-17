@@ -71,6 +71,7 @@ import {
   type EngineStep,
 } from './engine.ts';
 import { claudeEngine } from './claude-runner.ts';
+import { modelChangeReply } from './claude-settings.ts';
 import {
   DISCORD_FILE_LIMIT,
   SESSION_PREFIX,
@@ -1201,15 +1202,12 @@ async function runCommand(
           `🧬 **Model:** ${current ? `\`${current}\`` : 'CLI default'}`,
           '',
           'Change with `/model <alias-or-full-id>` (aliases: `fable`, `opus`, `sonnet`, `haiku`) or `/model default` to clear.',
-          '*Also configurable on the dashboard. Takes effect from the next message — no session reset.*',
+          '*Applies to chats and to background jobs on this host. Also configurable on the dashboard. Takes effect from the next message — no session reset.*',
         ].join('\n');
       }
-      if (arg.toLowerCase() === 'default' || arg.toLowerCase() === 'clear') {
-        setModel('');
-        return '✅ **Model reset to the CLI default.**';
-      }
-      setModel(arg);
-      return `✅ **Model set to \`${arg.trim()}\`.** Takes effect from the next message.`;
+      const clear = ['default', 'clear'].includes(arg.toLowerCase());
+      const sync = setModel(clear ? '' : arg);
+      return modelChangeReply(getModel(), sync);
     }
 
     case 'effort': {
