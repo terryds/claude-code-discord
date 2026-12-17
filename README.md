@@ -227,7 +227,7 @@ Available both as plain text and as native slash commands (registered per-guild,
 - `/stop` — interrupt the agent (kills that conversation's in-flight run and discards its queue)
 - `/queue <message>` — run a message *after* the current task finishes instead of replacing it; `/queue` alone lists the queue, `/queue clear` empties it
 - `/new_session` — fresh conversation *here* (other channels/threads keep their context)
-- `/model` — show or set the Claude model (`fable`, `opus`, `sonnet`, `haiku`, or a full id; `default` clears). Also written as `model` to `~/.claude/settings.json`, so scheduled jobs, background tasks and terminal sessions on this host that don't pick a model use the same one. With none set they use your account's default, which may be Fable
+- `/model` — show or set the Claude model (`fable`, `opus`, `sonnet`, `haiku`, or a full id; `default` clears). Also written as `model` to `~/.claude/settings.json`, so scheduled jobs, background tasks and terminal sessions on this host that don't pick a model use the same one. With none set they use your account's default, which may be Fable. Several relays under one user share that file, so there the last `/model` decides for background jobs; each relay's chats keep their own model.
 - `/effort` — show or set reasoning effort (`low`…`max`)
 - `/persona` — show or customize the assistant persona
 - `/skills` — list the agent skills available on this host
