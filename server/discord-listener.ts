@@ -62,6 +62,7 @@ import {
   getModel,
   setEffort,
   setModel,
+  parseModel,
   truncate as truncateTo,
   isAuthError,
   getAuthConfig,
@@ -1205,9 +1206,11 @@ async function runCommand(
           '*Applies to chats and to background jobs on this host. Also configurable on the dashboard. Takes effect from the next message — no session reset.*',
         ].join('\n');
       }
-      const clear = ['default', 'clear'].includes(arg.toLowerCase());
-      const sync = setModel(clear ? '' : arg);
-      return modelChangeReply(getModel(), sync);
+      const model = parseModel(arg);
+      if (model === undefined) {
+        return "⚠️ That doesn't look like a model, so nothing was changed. Use an alias (`fable`, `opus`, `sonnet`, `haiku`), a full model id, or `default`.";
+      }
+      return modelChangeReply(model, setModel(model));
     }
 
     case 'effort': {

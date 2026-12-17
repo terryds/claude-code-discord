@@ -106,6 +106,7 @@ import {
 import {
   getModel,
   setModel,
+  parseModel,
   getEffort,
   setEffort,
   isEffortLevel,
@@ -649,14 +650,17 @@ async function handleApi(req: Request, url: URL, server?: RequestIPServer): Prom
 
   if (p === '/model' && m === 'POST') {
     const body = await readBody<{ model?: string; effort?: string }>(req);
-    if (body.effort !== undefined) {
-      const e = body.effort.trim();
-      if (e && !isEffortLevel(e)) {
-        return err(400, `effort must be one of ${EFFORT_LEVELS.join(', ')} (or empty to clear)`);
-      }
-      setEffort(e);
+    const model = typeof body.model === 'string' ? parseModel(body.model) : undefined;
+    const effort = typeof body.effort === 'string' ? body.effort.trim() : undefined;
+    // Validate both before saving either.
+    if (body.model !== undefined && model === undefined) {
+      return err(400, 'model must be an alias or a model id (one word, or empty to clear)');
     }
-    const sync = body.model === undefined ? null : setModel(body.model);
+    if (effort && !isEffortLevel(effort)) {
+      return err(400, `effort must be one of ${EFFORT_LEVELS.join(', ')} (or empty to clear)`);
+    }
+    if (effort !== undefined) setEffort(effort);
+    const sync = model === undefined ? null : setModel(model);
     return json({
       ok: true,
       model: getModel(),

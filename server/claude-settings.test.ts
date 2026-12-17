@@ -102,8 +102,8 @@ describe('writeClaudeModel', () => {
 });
 
 // In a child process: engine.ts opens ./data/app.db, which must not be ours.
-describe('setModel', () => {
-  function setModel(model: string): { saved: string | null; sync: { ok: boolean } } {
+describe('engine model setting', () => {
+  function inEngine(body: string): any {
     const cwd = join(dir, 'relay');
     mkdirSync(cwd, { recursive: true });
     const engine = JSON.stringify(resolve(import.meta.dir, 'engine.ts'));
@@ -112,8 +112,7 @@ describe('setModel', () => {
         process.execPath,
         '-e',
         `const e = await import(${engine});
-         const sync = e.setModel(${JSON.stringify(model)});
-         console.log(JSON.stringify({ saved: e.getModel(), sync }));`,
+         console.log(JSON.stringify(await (async () => { ${body} })()));`,
       ],
       { cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: dir } }
     );
@@ -121,10 +120,24 @@ describe('setModel', () => {
     return JSON.parse(r.stdout.toString());
   }
 
+  const setModel = (model: string | null) =>
+    inEngine(`const sync = e.setModel(${JSON.stringify(model)}); return { saved: e.getModel(), sync };`);
+
+  test('accepts aliases and ids, and refuses what would break every run on the host', () => {
+    const parse = (inputs: string[]) =>
+      // undefined does not survive JSON
+      inEngine(`return ${JSON.stringify(inputs)}.map((i) => { const m = e.parseModel(i); return m === undefined ? 'refused' : m; });`);
+    expect(parse([' Opus ', 'opus[1m]', 'claude-opus-5-5', 'us.anthropic.claude-opus-5-5-v1:0'])).toEqual([
+      'opus', 'opus[1m]', 'claude-opus-5-5', 'us.anthropic.claude-opus-5-5-v1:0',
+    ]);
+    expect(parse(['', 'default', 'Clear'])).toEqual([null, null, null]);
+    expect(parse(['opus please', '-p', '--model', 'a\nb', 'x'.repeat(201)])).toEqual(Array(5).fill('refused'));
+  });
+
   test('saves to the relay and to the settings file, and clears both', () => {
-    expect(setModel(' opus ')).toMatchObject({ saved: 'opus', sync: { ok: true } });
+    expect(setModel('opus')).toMatchObject({ saved: 'opus', sync: { ok: true } });
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ model: 'opus' });
-    expect(setModel('')).toMatchObject({ saved: null, sync: { ok: true } });
+    expect(setModel(null)).toMatchObject({ saved: null, sync: { ok: true } });
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({});
   });
 

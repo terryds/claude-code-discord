@@ -246,17 +246,42 @@ export function isEffortLevel(v: string): v is EffortLevel {
   return (EFFORT_LEVELS as readonly string[]).includes(v);
 }
 
-export function getModel(): string | null {
-  const v = getSetting(MODEL_KEY);
-  return v && v.trim() ? v.trim() : null;
+/**
+ * A model alias or id as the CLI takes it: one word, not starting with "-"
+ * (which the CLI would read as another flag). Covers aliases (`opus`,
+ * `opus[1m]`), full ids, and Bedrock/Vertex ids and ARNs. Anything else is a
+ * typo ("/model opus please") that would make every following run on this
+ * host fail, since the model also goes into Claude Code's settings file.
+ */
+export function isModelName(v: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]*$/.test(v) && v.length <= 200;
 }
 
-/** Empty clears. The relay's own setting is saved even if the file write fails. */
-export function setModel(model: string): SettingsSync {
-  const m = model.trim();
-  if (m) setSetting(MODEL_KEY, m);
+/**
+ * What the user typed as a model: null for "use the default", undefined when
+ * it cannot be a model. Aliases are lowercase; a full id is kept as typed.
+ */
+export function parseModel(input: string): string | null | undefined {
+  const v = input.trim();
+  const lower = v.toLowerCase();
+  if (!v || lower === 'default' || lower === 'clear') return null;
+  if (!isModelName(v)) return undefined;
+  return (MODEL_ALIASES as readonly string[]).includes(lower) ? lower : v;
+}
+
+export function getModel(): string | null {
+  const v = getSetting(MODEL_KEY)?.trim();
+  return v && isModelName(v) ? v : null;
+}
+
+/**
+ * Save a model that parseModel() accepted; null clears. The relay's own setting
+ * is saved even if the file write fails.
+ */
+export function setModel(model: string | null): SettingsSync {
+  if (model) setSetting(MODEL_KEY, model);
   else deleteSetting(MODEL_KEY);
-  return writeClaudeModel(m || null);
+  return writeClaudeModel(model);
 }
 
 export function getEffort(): EffortLevel | null {
